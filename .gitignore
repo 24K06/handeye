@@ -1,0 +1,21 @@
+# WorkBuddy 工作区内部数据（不进源码仓）
+.workbuddy/
+
+# 本地构建产物
+/target/
+*.exe
+*.pdb
+*.msi
+*.zip
+
+# 明文凭证与本地密钥（B 类，绝不入库）
+*.pem
+*.key
+*.pfx
+*.jks
+.env
+secrets.md
+
+# 日志与临时文件
+/logs/
+*.log
