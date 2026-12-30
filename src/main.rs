@@ -1,4 +1,5 @@
 mod capture;
+mod gate;
 mod logging;
 mod snapshot;
 mod uia;
@@ -97,6 +98,56 @@ fn probe(root: &Path) -> i32 {
     }
 }
 
+fn gate_probe(root: &Path) -> i32 {
+    enable_dpi_awareness();
+    let logger = Logger::init(root).ok();
+    let mut senser = Senser::new(SenseConfig::default());
+    let prior = senser.collect();
+    let snap = senser.collect();
+    let tree = match &snap.uia {
+        UiaChannel::Tree(t) if !t.nodes.is_empty() => t,
+        other => {
+            println!("GATE no_tree uia={}", other.name());
+            return 1;
+        }
+    };
+    // Demo target: the root node of the foreground window's control tree, plain click.
+    let root_node = &tree.nodes[0];
+    let req = gate::ActionRequest::new(
+        gate::ActionKind::Click,
+        gate::TargetQuery {
+            name: Some(root_node.name.clone()),
+            automation_id: None,
+            control_type: Some(root_node.control_type),
+        },
+    );
+    let expected_hwnd = snap.window.as_ref().map(|w| w.hwnd).unwrap_or(0);
+    let occluders = snap
+        .window
+        .as_ref()
+        .map(|w| gate::obstructing_rects(w.hwnd))
+        .unwrap_or_default();
+    let decision = gate::decide(&gate::GateInput {
+        snapshot: &snap,
+        prior: Some(&prior),
+        expected_hwnd,
+        occluders: &occluders,
+        request: &req,
+    });
+    let line = decision.summary();
+    if let Some(l) = &logger {
+        let _ = l.log(Channel::System, &format!("gate {}", line));
+    }
+    println!(
+        "GATE {} occluders={} nodes={} prior_nodes={}",
+        line,
+        occluders.len(),
+        tree.nodes.len(),
+        prior.uia_nodes()
+    );
+    0
+}
+
 fn selftest(base: &Path) -> i32 {
     let root = base.join("handeye_selftest_logs");
     let _ = fs::remove_dir_all(&root);
@@ -184,6 +235,9 @@ fn main() {
     let root = root_dir();
     if args.iter().any(|a| a == "--probe") {
         std::process::exit(probe(&root));
+    }
+    if args.iter().any(|a| a == "--gate") {
+        std::process::exit(gate_probe(&root));
     }
     enable_dpi_awareness();
     let logger = Logger::init(&root).expect("init logger");
