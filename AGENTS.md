@@ -8,11 +8,12 @@
 
 ## 源码位置
 - 私有源码仓：https://gitee.com/lv06/handeye
+- 发布仓：https://gitee.com/quartz-lab/B3（只放发布包与更新清单，不放源码与签名密钥；B1/B2 属其他项目）
 - 项目共享云空间：根目录（计划/约定文档）、`HandEye-源码/`（源码副本）
 - 服务器源码目录：`/home/ubuntu/ai-handoff/src/handeye`（官方自动巡检）
 - 服务器 ops 看板：`http://43.143.81.7/ops/8MxWGoPFH7Byut08bwT2fMLQjrUkVGKh/mcp`，project 填英文代号 `handeye`
 - 面板（用户验收用）：`http://43.143.81.7/ops/8MxWGoPFH7Byut08bwT2fMLQjrUkVGKh/panel`
-> 凭证纪律：上述链接自带访问密钥，只发给信任的 AI，不进公开仓库、不进发布包、不回显到公开日志。发布仓库与签名密钥待用户提供，未填先问、不猜。
+> 凭证纪律：上述链接自带访问密钥，只发给信任的 AI，不进公开仓库、不进发布包、不回显到公开日志。签名起步采用本机自签（D-009，用户授权），正式签名密钥与发布授权待用户明确指令，未填先问、不猜。
 
 ## 开工顺序（先读，没读完不许动手）
 1. `list_projects()` → 认项目代号 `handeye`

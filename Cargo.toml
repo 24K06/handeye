@@ -1,0 +1,17 @@
+[package]
+name = "handeye"
+version = "0.0.1"
+edition = "2021"
+description = "Windows voice desktop control, self-developed"
+license = "Proprietary"
+
+[[bin]]
+name = "handeye"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
