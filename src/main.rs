@@ -1,9 +1,101 @@
+mod capture;
 mod logging;
+mod snapshot;
+mod uia;
 
 use logging::{Channel, Logger, MAX_FILE_BYTES};
+use snapshot::{FrameStatus, Senser, SenseConfig, UiaChannel};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Serializes tests that touch the real desktop (foreground window / GDI object counts).
+#[cfg(test)]
+pub(crate) static TEST_DESKTOP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn enable_dpi_awareness() {
+    // UIA rectangles and screen capture must share physical-pixel coordinates.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+}
+
+fn probe(root: &Path) -> i32 {
+    enable_dpi_awareness();
+    let logger = Logger::init(root).ok();
+    let cfg = SenseConfig::default();
+    let mut senser = Senser::new(cfg.clone());
+    let snap = senser.collect();
+    let line = snap.summary();
+    if let Some(l) = &logger {
+        let _ = l.log(Channel::System, &format!("probe {}", line));
+    }
+    println!(
+        "PROBE {} limits(depth={},nodes={},timeout_ms={})",
+        line, cfg.uia.max_depth, cfg.uia.max_nodes, cfg.uia.timeout_ms
+    );
+    if let Some(w) = &snap.window {
+        println!(
+            "WINDOW hwnd=0x{:X} pid={} process={} class={} title={}",
+            w.hwnd, w.pid, w.process, w.class_name, w.title
+        );
+    }
+    match &snap.uia {
+        UiaChannel::Tree(t) => {
+            println!(
+                "UIA nodes={} depth_truncated={} nodes_truncated={} timed_out={} elapsed_us={}",
+                t.nodes.len(),
+                t.depth_truncated,
+                t.nodes_truncated,
+                t.timed_out,
+                t.elapsed_us
+            );
+            for n in t.nodes.iter().take(8) {
+                println!(
+                    "NODE depth={} type={} name={:?} automation_id={:?} rect={:?} visible={} enabled={} invoke={} value={} toggle={}",
+                    n.depth,
+                    n.control_type,
+                    n.name,
+                    n.automation_id,
+                    n.rect,
+                    n.visible,
+                    n.enabled,
+                    n.has_invoke,
+                    n.has_value,
+                    n.has_toggle
+                );
+            }
+        }
+        other => println!("UIA status={}", other.name()),
+    }
+    match (&snap.frame, snap.frame_status) {
+        (Some(f), FrameStatus::Ok) => println!(
+            "FRAME {}x{} origin=({},{}) backend={} bytes={} black={} capture_us={}",
+            f.width,
+            f.height,
+            f.origin_x,
+            f.origin_y,
+            f.backend.name(),
+            f.bytes(),
+            f.is_black(),
+            f.capture_us
+        ),
+        (_, st) => println!("FRAME status={} error={:?}", st.name(), snap.frame_error),
+    }
+    let stamp_ok = snap.uia_stamp_consistent() && snap.frame_stamp_consistent();
+    let ident_ok = snap.window_identity_consistent();
+    println!(
+        "CHECK stamp_consistent={} identity_consistent={} stale={}",
+        stamp_ok, ident_ok, snap.stale
+    );
+    if stamp_ok && ident_ok && !snap.stale {
+        0
+    } else {
+        1
+    }
+}
 
 fn selftest(base: &Path) -> i32 {
     let root = base.join("handeye_selftest_logs");
@@ -77,15 +169,23 @@ fn selftest(base: &Path) -> i32 {
     0
 }
 
+fn root_dir() -> PathBuf {
+    env::var("HANDEYE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| env::current_dir().unwrap_or_default())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "--selftest") {
         let base = env::temp_dir();
         std::process::exit(selftest(&base));
     }
-    let root = env::var("HANDEYE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::current_dir().unwrap_or_default());
+    let root = root_dir();
+    if args.iter().any(|a| a == "--probe") {
+        std::process::exit(probe(&root));
+    }
+    enable_dpi_awareness();
     let logger = Logger::init(&root).expect("init logger");
     logger
         .log(Channel::System, "startup display=0.0.1 build=1")
