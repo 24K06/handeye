@@ -1,6 +1,9 @@
 mod capture;
+mod executor;
 mod gate;
+mod input_hook;
 mod logging;
+mod pointer_lease;
 mod snapshot;
 mod uia;
 
@@ -148,6 +151,130 @@ fn gate_probe(root: &Path) -> i32 {
     0
 }
 
+fn demo_snapshot(tick: u64) -> snapshot::Snapshot {
+    use capture::{BackendKind, Frame};
+    use snapshot::{FrameStatus, Snapshot, TickStamp, UiaChannel, WindowInfo};
+    use uia::{UiNode, UiTree};
+    let (w, h) = (400u32, 300u32);
+    let mut bgra = vec![0u8; (w * h) as usize * 4];
+    for p in bgra.chunks_exact_mut(4) {
+        p.copy_from_slice(&[150, 120, 90, 255]);
+    }
+    let mut frame = Frame::new(w, h, 0, 0, bgra, 0x1000, BackendKind::Fake);
+    for y in 100..140i32 {
+        for x in 100..200i32 {
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            frame.bgra[idx..idx + 4].copy_from_slice(&[40, 180, 20, 255]);
+        }
+    }
+    let stamp = TickStamp {
+        tick,
+        unix_ms: 1_700_000_000_000 + tick,
+    };
+    let nodes = vec![
+        UiNode {
+            depth: 0,
+            name: "HandEye Demo".to_string(),
+            control_type: 50032,
+            automation_id: "root".to_string(),
+            rect: [0, 0, 400, 300],
+            visible: true,
+            enabled: true,
+            has_invoke: false,
+            has_value: false,
+            has_toggle: false,
+        },
+        UiNode {
+            depth: 1,
+            name: "OK".to_string(),
+            control_type: 50000,
+            automation_id: "okBtn".to_string(),
+            rect: [100, 100, 200, 140],
+            visible: true,
+            enabled: true,
+            has_invoke: false,
+            has_value: false,
+            has_toggle: false,
+        },
+    ];
+    Snapshot {
+        stamp,
+        window: Some(WindowInfo {
+            hwnd: 0x1000,
+            pid: 4242,
+            process: "demo.exe".to_string(),
+            title: "HandEye Demo".to_string(),
+            class_name: "HandEyeDemo".to_string(),
+            rect: [0, 0, 400, 300],
+        }),
+        uia: UiaChannel::Tree(UiTree {
+            hwnd: 0x1000,
+            nodes,
+            depth_truncated: false,
+            nodes_truncated: false,
+            timed_out: false,
+            elapsed_us: 40,
+        }),
+        uia_stamp: Some(stamp),
+        frame: Some(frame),
+        frame_stamp: Some(stamp),
+        frame_status: FrameStatus::Ok,
+        frame_error: None,
+        stale: false,
+        elapsed_ms: 4,
+    }
+}
+
+fn exec_demo(root: &Path) -> i32 {
+    use std::sync::Arc;
+    let logger = Logger::init(root).ok();
+    let (dev, dlog) = executor::FakeDevice::new((600, 400));
+    let lease = Arc::new(pointer_lease::Lease::new());
+    let (inv, _ilog) = executor::FakeInvoker::new();
+    let mut exec = executor::Executor::new(
+        executor::ExecConfig::default(),
+        Box::new(dev),
+        lease.clone(),
+        Box::new(inv),
+    );
+    let base = demo_snapshot(1);
+    let fresh = demo_snapshot(2);
+    let req = gate::ActionRequest::new(gate::ActionKind::Click, gate::TargetQuery::by_name("OK"));
+    let decision = gate::GateDecision {
+        outcome: gate::GateOutcome::SkipModel { target_index: 1 },
+        failed: Vec::new(),
+        target_index: Some(1),
+        matched: 1,
+        high_risk: false,
+    };
+    let mut source = executor::ScriptedSource::new(vec![fresh]);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut feed = input_hook::ChannelFeed::new(rx);
+    let out = exec.execute(&decision, &req, &base, None, None, &mut source, &mut feed);
+    let line = out.summary();
+    if let Some(l) = &logger {
+        let _ = l.log(Channel::System, &format!("exec_demo {}", line));
+    }
+    println!(
+        "EXEC {} fresh_calls={} virtual_pos={:?}",
+        line,
+        source.fresh_calls,
+        exec.virtual_pos()
+    );
+    let dl = dlog.lock().unwrap();
+    println!(
+        "DEVICE clicks={} cursor={:?} borrowed_left={}",
+        dl.clicks.len(),
+        dl.cursor,
+        lease.home().is_some()
+    );
+    if matches!(out, executor::ExecOutcome::Done { .. }) {
+        0
+    } else {
+        1
+    }
+}
+
 fn selftest(base: &Path) -> i32 {
     let root = base.join("handeye_selftest_logs");
     let _ = fs::remove_dir_all(&root);
@@ -238,6 +365,9 @@ fn main() {
     }
     if args.iter().any(|a| a == "--gate") {
         std::process::exit(gate_probe(&root));
+    }
+    if args.iter().any(|a| a == "--exec-demo") {
+        std::process::exit(exec_demo(&root));
     }
     enable_dpi_awareness();
     let logger = Logger::init(&root).expect("init logger");
