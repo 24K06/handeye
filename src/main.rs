@@ -537,6 +537,8 @@ impl StepRunner for LiveRunner {
         }
         let req = gate::ActionRequest::new(step.kind, step.target.clone());
         let snap = self.senser.collect();
+        // T-041：有标注时顺手做一次内容跟踪（没标注直接返回，不占开销）
+        let _ = crate::annotate_window::track_frame(snap.frame.as_ref(), self.log.as_ref());
         let expected_hwnd = snap.window.as_ref().map(|w| w.hwnd).unwrap_or(0);
         let occluders = snap
             .window
@@ -721,6 +723,35 @@ impl LiveRunner {
                 }
                 StepOutcome::Done
             }
+            Routed::Annotate {
+                text,
+                x,
+                y,
+                to_x,
+                to_y,
+            } => {
+                // T-041：标注层（框 + 文字），第一次用时按需开窗
+                let shape = crate::annotate::Shape::Box([x as f32, y as f32, to_x as f32, to_y as f32]);
+                match crate::annotate_window::add_mark(shape, &text) {
+                    Ok(id) => {
+                        println!("EXEC annotate id={} text_len={}", id, text.chars().count());
+                        if let Some(l) = &self.log {
+                            let _ = l.log(
+                                Channel::Operation,
+                                &format!("exec annotate id={} text_len={}", id, text.chars().count()),
+                            );
+                        }
+                        StepOutcome::Done
+                    }
+                    Err(e) => {
+                        println!("EXEC annotate failed {}", e);
+                        if let Some(l) = &self.log {
+                            let _ = l.log(Channel::System, &format!("annotate failed {}", e));
+                        }
+                        StepOutcome::Aborted("annotate_failed".to_string())
+                    }
+                }
+            }
             Routed::Refused { reason, detail, .. } => self.refuse_act(act, reason, &detail),
         }
     }
@@ -746,6 +777,7 @@ impl LiveRunner {
             }
         };
         let snap = self.senser.collect();
+        let _ = crate::annotate_window::track_frame(snap.frame.as_ref(), self.log.as_ref());
         let expected_hwnd = match snap.window.as_ref().map(|w| w.hwnd) {
             Some(h) => h,
             None => {
@@ -1147,7 +1179,7 @@ fn cmd_daemon(root: &Path) -> i32 {
     if let Ok(l) = Logger::init(root) {
         let _ = l.log(Channel::System, "daemon start");
     }
-    let inbox = std::sync::Arc::new(daemon::win::Inbox::<overlay::UiAction>::new());
+    let inbox = std::sync::Arc::new(daemon::win::Inbox::<daemon::win::Wake>::new());
     let ui_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let stop = ui_stop.clone();
@@ -1180,7 +1212,7 @@ fn cmd_daemon(root: &Path) -> i32 {
             }
             Ok(a) => {
                 println!("UI_ACTION {:?}", a);
-                inbox.push(a);
+                inbox.push(daemon::win::Wake::Ui(a));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,

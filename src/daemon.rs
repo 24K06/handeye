@@ -15,8 +15,11 @@
 #![allow(dead_code)]
 
 use crate::ball::BallState;
+use crate::laps;
+use crate::level_meter::{Hint, Meter};
 use crate::logging::{Channel, Logger};
 use crate::phrases::{self, VoiceCommand};
+use std::time::Instant;
 
 /// 180 秒没有任何操作就回待命，记一条 `idle clear`。
 pub const IDLE_CLEAR_MS: u64 = 180_000;
@@ -66,6 +69,8 @@ pub enum Cmd {
     Show(BallState),
     /// 小球状态条上显示一句人话（错误提示 / 设置已更新）。
     Notice(String),
+    /// T-041：听写结果上屏到打字窗（窗口开着时才发）。
+    ToTypeBox { text: String },
 }
 
 /// 小球上点出来的几个动作（接线层把 `overlay::UiAction` 翻成这几个）。
@@ -91,6 +96,9 @@ pub struct Stats {
     pub stt_failed: u32,
     pub silent: u32,
     pub restart_cancels: u32,
+    /// T-041：打字窗里上屏的句数 / 回车发出的句数。
+    pub typebox_puts: u32,
+    pub typebox_lines: u32,
 }
 
 /// 语音检测：按 `voice::VOICE` 门限数一数这段录音里有多少 40ms 块算人声。
@@ -118,6 +126,43 @@ pub fn worth_transcribing(samples: &[i16], rate: u32) -> bool {
     voiced > 0
 }
 
+/// 一次任务的打点（毫秒，均来自调用方传入的同一个时钟）。
+#[derive(Clone, Copy, Debug, Default)]
+struct Lap {
+    start: u64,
+    wake: Option<u64>,
+    listen: Option<u64>,
+    first_word: Option<u64>,
+    first_action: Option<u64>,
+}
+
+/// 把各点时刻夹成六段毫秒数：wake_ms / listen_ms / first_word_ms / first_action_ms / execute_ms / total_ms。
+/// 缺的点按上一个已到达的点算（该段记 0）；乱序 / 倒流按 0 段；五段相加等于总长。
+pub fn lap_parts(
+    start: u64,
+    wake: Option<u64>,
+    listen: Option<u64>,
+    first_word: Option<u64>,
+    first_action: Option<u64>,
+    end: u64,
+) -> [u64; 6] {
+    let mut last = start;
+    let mut chain = Vec::with_capacity(4);
+    for m in [wake, listen, first_word, first_action] {
+        let t = m.unwrap_or(last).max(last);
+        chain.push(t);
+        last = t;
+    }
+    let end = end.max(last);
+    let t = [start, chain[0], chain[1], chain[2], chain[3], end];
+    let mut out = [0u64; 6];
+    for i in 0..5 {
+        out[i] = t[i + 1].saturating_sub(t[i]);
+    }
+    out[5] = end - start;
+    out
+}
+
 /// 纯逻辑主循环：所有计时由调用方传入（毫秒），离线可测。
 pub struct Daemon {
     log: Option<Logger>,
@@ -132,6 +177,13 @@ pub struct Daemon {
     idle_ms: u64,
     /// 这一轮空闲是否已经记过 `idle clear`。
     idle_logged: bool,
+    /// T-041：打字窗是否开着（听写结果上屏而不是送 Agent）。
+    type_open: bool,
+    /// T-041：音量条 + 丢话检测。
+    meter: Meter,
+    /// T-041：六段耗时打点（一次说话一句）。
+    lap: Option<Lap>,
+    lap_kind: &'static str,
     /// 语音原文只按 `[log] text` 记字数或全文（先脱敏）。
     pub stats: Stats,
 }
@@ -147,6 +199,10 @@ impl Daemon {
             confirm: false,
             idle_ms: 0,
             idle_logged: false,
+            type_open: false,
+            meter: Meter::new(Instant::now()),
+            lap: None,
+            lap_kind: "voice",
             stats: Stats::default(),
         }
     }
@@ -182,6 +238,129 @@ impl Daemon {
         self.idle_logged = false;
     }
 
+    // ---- T-041 打字窗：听写上屏、回车发出 ----
+
+    /// 小球「输入」点了、打字窗要开了。
+    pub fn on_typebox_opened(&mut self) -> Vec<Cmd> {
+        self.type_open = true;
+        self.note(Channel::Operation, "typebox open");
+        Vec::new()
+    }
+
+    /// 打字窗关了（Esc / 被点走 / 打开失败）：不再把听写往窗里塞。
+    pub fn on_typebox_closed(&mut self) -> Vec<Cmd> {
+        if self.type_open {
+            self.note(Channel::Operation, "typebox closed");
+        }
+        self.type_open = false;
+        Vec::new()
+    }
+
+    /// 打字窗里回车提交了一句话：当成一句话送 Agent（T-041「回车发出」）。
+    pub fn on_typebox_line(&mut self, text: &str, now_ms: u64) -> Vec<Cmd> {
+        self.touch();
+        self.type_open = false;
+        let t = text.trim();
+        if t.is_empty() {
+            return vec![Cmd::Show(BallState::Idle)];
+        }
+        self.stats.typebox_lines += 1;
+        self.stats.utterances += 1;
+        self.task = true;
+        self.confirm = false;
+        self.phase = Phase::Working;
+        self.begin_lap("typed", now_ms);
+        self.lap_listen(now_ms);
+        self.note(
+            Channel::Operation,
+            &format!("typebox line chars={}", t.chars().count()),
+        );
+        vec![
+            Cmd::Show(BallState::Listening),
+            Cmd::ToAgent {
+                utterance: t.to_string(),
+            },
+        ]
+    }
+
+    pub fn is_typebox_open(&self) -> bool {
+        self.type_open
+    }
+
+    // ---- T-041 音量条与丢话检测 ----
+
+    /// 喂一块 40ms 的峰值（0..1），音量条与丢话检测都看它。
+    pub fn level_feed(&mut self, peak: f32) {
+        self.meter.level(peak);
+    }
+
+    /// 当前音量条那一行（「音量 ▁▂… ▁▂… dB」）。
+    pub fn level_line(&self) -> String {
+        self.meter.live(false)
+    }
+
+    /// 一直等着却没出字时的提示（静音 / 太小声 / 有声音没字 / 中途断了）；有提示就记一条日志。
+    pub fn level_hint(&mut self, now: Instant) -> Option<&'static str> {
+        let h = self.meter.hint(now)?;
+        self.note(Channel::System, &format!("level hint kind={:?}", h));
+        Some(h.words())
+    }
+
+    // ---- T-041 六段耗时 ----
+
+    fn begin_lap(&mut self, kind: &'static str, now_ms: u64) {
+        self.lap = Some(Lap {
+            start: now_ms,
+            ..Lap::default()
+        });
+        self.lap_kind = kind;
+    }
+
+    fn lap_wake(&mut self, now_ms: u64) {
+        if let Some(l) = &mut self.lap {
+            if l.wake.is_none() {
+                l.wake = Some(now_ms);
+            }
+        }
+    }
+
+    fn lap_listen(&mut self, now_ms: u64) {
+        if let Some(l) = &mut self.lap {
+            if l.listen.is_none() {
+                l.listen = Some(now_ms);
+            }
+            if l.first_word.is_none() {
+                l.first_word = Some(now_ms);
+            }
+        }
+    }
+
+    fn lap_first_action(&mut self, now_ms: u64) {
+        if let Some(l) = &mut self.lap {
+            if l.first_action.is_none() {
+                l.first_action = Some(now_ms);
+            }
+        }
+    }
+
+    /// 到终点：六段耗时写一行 `laps task=…`（一次任务恰好 1 条）。
+    fn lap_finish(&mut self, now_ms: u64) {
+        let Some(l) = self.lap.take() else {
+            return;
+        };
+        let parts = lap_parts(
+            l.start,
+            l.wake,
+            l.listen,
+            l.first_word,
+            l.first_action,
+            now_ms,
+        );
+        if let Some(lg) = &self.log {
+            let _ = laps::write_log(lg, self.lap_kind, parts);
+        }
+    }
+
     /// 热键按下 / 抬起。按下立刻切「在听」并要求开麦（≤100ms 内球就变）。
     pub fn on_hotkey(&mut self, down: bool, _now_ms: u64) -> Vec<Cmd> {
         self.touch();
@@ -193,6 +372,9 @@ impl Daemon {
             self.stats.hotkey_downs += 1;
             self.note(Channel::Operation, "hotkey down");
             self.phase = Phase::Listening;
+            if self.lap.is_none() {
+                self.begin_lap("voice", _now_ms);
+            }
             return vec![Cmd::Show(BallState::Listening), Cmd::OpenMic];
         }
         if !self.held {
@@ -221,6 +403,7 @@ impl Daemon {
             self.mic_open = true;
             self.stats.mic_opens += 1;
             self.note(Channel::Operation, "mic open");
+            self.lap_wake(_now_ms);
         }
         Vec::new()
     }
@@ -241,14 +424,25 @@ impl Daemon {
         ]
     }
 
-    /// 松手了但没录到够长的人声（太短 / 静音）：不送听写。
+    /// 松手了但没录到够长的人声（太短 / 静音）：不送听写，按丢话检测给人话（T-041）。
     pub fn on_released_empty(&mut self, _now_ms: u64) -> Vec<Cmd> {
         self.stats.silent += 1;
-        self.note(Channel::Operation, "voice silent");
+        let hint = if self.meter.silent() {
+            Hint::Silent
+        } else if !self.meter.voice() {
+            Hint::Quiet
+        } else {
+            Hint::Unheard
+        };
+        self.note(
+            Channel::Operation,
+            &format!("voice silent hint={:?}", hint),
+        );
         if self.phase == Phase::Listening || self.phase == Phase::Working {
             self.phase = Phase::Idle;
         }
-        vec![Cmd::Show(BallState::Idle)]
+        self.lap = None;
+        vec![Cmd::Show(BallState::Idle), Cmd::Notice(hint.words().to_string())]
     }
 
     /// 听写回来的文字：短语本地秒判，其余送 Agent。
@@ -259,6 +453,21 @@ impl Daemon {
             self.note(Channel::Operation, "stt empty");
             self.phase = Phase::Idle;
             return vec![Cmd::Show(BallState::Idle)];
+        }
+        self.meter.heard(t, Instant::now());
+        // T-041：打字窗开着 → 听写结果上屏到窗里，不送 Agent（等回车发出）
+        if self.type_open {
+            self.stats.typebox_puts += 1;
+            self.phase = Phase::Idle;
+            self.task = false;
+            self.lap = None;
+            self.note(
+                Channel::Operation,
+                &format!("typebox put chars={}", t.chars().count()),
+            );
+            return vec![Cmd::ToTypeBox {
+                text: t.to_string(),
+            }];
         }
         match phrases::classify(t) {
             VoiceCommand::Stop | VoiceCommand::Correct => {
@@ -271,6 +480,7 @@ impl Daemon {
                 self.task = false;
                 self.confirm = false;
                 self.phase = Phase::Idle;
+                self.lap = None;
                 vec![Cmd::Cancel, Cmd::Show(BallState::Idle)]
             }
             VoiceCommand::Refuse => {
@@ -278,6 +488,7 @@ impl Daemon {
                 self.note(Channel::Operation, "voice refuse");
                 let pending = self.confirm;
                 self.confirm = false;
+                self.lap = None;
                 if pending {
                     self.task = false;
                     self.phase = Phase::Idle;
@@ -306,6 +517,7 @@ impl Daemon {
                 self.task = false;
                 self.confirm = false;
                 self.phase = Phase::Idle;
+                self.lap = None;
                 self.note(Channel::Operation, "voice finished");
                 vec![Cmd::Cancel, Cmd::Show(BallState::Idle)]
             }
@@ -314,6 +526,7 @@ impl Daemon {
                 self.task = true;
                 self.confirm = false;
                 self.phase = Phase::Working;
+                self.lap_listen(_now_ms);
                 vec![
                     Cmd::Show(BallState::Listening),
                     Cmd::ToAgent {
@@ -347,6 +560,9 @@ impl Daemon {
                     return Vec::new();
                 }
                 self.phase = Phase::Working;
+                if st == State::Executing {
+                    self.lap_first_action(_now_ms);
+                }
                 vec![Cmd::Show(BallState::Executing)]
             }
             State::ConfirmPending => {
@@ -360,9 +576,13 @@ impl Daemon {
                 self.confirm = false;
                 self.touch();
                 self.note(Channel::Operation, "done");
+                self.lap_finish(_now_ms);
                 vec![Cmd::Show(BallState::Done)]
             }
             State::Idle => {
+                if self.task {
+                    self.lap = None;
+                }
                 self.task = false;
                 self.confirm = false;
                 if self.phase == Phase::Listening {
@@ -401,6 +621,7 @@ impl Daemon {
                 self.task = false;
                 self.confirm = false;
                 self.phase = Phase::Idle;
+                self.lap = None;
                 self.note(Channel::Operation, "ui cancel");
                 vec![Cmd::Cancel, Cmd::Show(BallState::Idle)]
             }
@@ -439,6 +660,7 @@ impl Daemon {
         self.task = false;
         self.confirm = false;
         self.phase = Phase::Idle;
+        self.lap = None;
         if was_busy {
             self.stats.restart_cancels += 1;
             self.note(
@@ -512,6 +734,15 @@ pub mod win {
         fn default() -> Self {
             Self::new()
         }
+    }
+
+    /// 界面 / 打字窗 → 工作线程的消息（T-041：多出打字窗回车提交与关闭）。
+    pub enum Wake {
+        Ui(UiAction),
+        /// 打字窗里回车提交的一句话。
+        Typed(String),
+        /// 打字窗关了（Esc / 取消 / 打开失败）。
+        TypeClosed,
     }
 
     /// 走真执行器，顺手把每一步写到小球上。
@@ -622,6 +853,7 @@ pub mod win {
     struct Worker {
         root: PathBuf,
         ui: Arc<UiShared>,
+        inbox: Arc<Inbox<Wake>>,
         log: Option<Logger>,
         s: crate::settings::Settings,
         core: Daemon,
@@ -710,6 +942,14 @@ pub mod win {
                         self.ag_tx.clone(),
                     );
                 }
+                Cmd::ToTypeBox { text } => {
+                    // T-041：听写结果上屏到打字窗
+                    let ok = crate::type_box::put_text(&text);
+                    self.note(
+                        Channel::Operation,
+                        &format!("typebox put ok={} chars={}", ok, text.chars().count()),
+                    );
+                }
                 Cmd::Confirm { approved } => {
                     let id = self.utt_id;
                     let _ = self.ag_tx.send(AgentEvent::Confirm { id, approved });
@@ -741,6 +981,10 @@ pub mod win {
                 Channel::Operation,
                 &format!("voice gate voiced={} total={} ms={}", voiced, total, ms),
             );
+            self.note(
+                Channel::Operation,
+                &format!("level {}", self.core.level_line()),
+            );
             let wav = crate::transcriber::encode_wav(crate::mic::CAPTURE_RATE, &samples);
             self.stt_rx = Some(transcribe_async(
                 self.stt_cfg.clone(),
@@ -754,7 +998,7 @@ pub mod win {
     pub fn run_worker(
         root: PathBuf,
         ui: Arc<UiShared>,
-        inbox: Arc<Inbox<UiAction>>,
+        inbox: Arc<Inbox<Wake>>,
         run: WorkerRun,
     ) {
         let log = Logger::init(&root).ok();
@@ -868,6 +1112,7 @@ pub mod win {
         let mut w = Worker {
             root,
             ui: ui.clone(),
+            inbox: inbox.clone(),
             log,
             s,
             core,
@@ -885,7 +1130,7 @@ pub mod win {
         w.busy.store(w.core.is_busy(), Ordering::Relaxed);
 
         let mut last_tick = Instant::now();
-        let mut acts: Vec<UiAction> = Vec::new();
+        let mut acts: Vec<Wake> = Vec::new();
         while !w.stop.load(Ordering::Relaxed) {
             // 1) 热键：按下开麦 / 抬起关麦
             if let Some(h) = hot.as_ref() {
@@ -922,32 +1167,55 @@ pub mod win {
                 }
             }
 
-            // 2) 采集音频块（只在开麦时）
+            // 2) 采集音频块（只在开麦时）；每 40ms 一块喂音量条
             if w.core.is_mic_open() {
                 if let Some(cap) = w.cap.as_mut() {
+                    let before = w.pcm.len();
                     cap.poll(&mut w.pcm);
+                    if w.pcm.len() > before {
+                        for chunk in w.pcm[before..].chunks(crate::voice::CHUNK) {
+                            w.core.level_feed(crate::voice::rms(chunk));
+                        }
+                    }
+                }
+                let now_i = Instant::now();
+                if let Some(words) = w.core.level_hint(now_i) {
+                    w.apply(vec![Cmd::Notice(words.to_string())]);
                 }
             }
 
-            // 3) 小球 / 托盘上的动作
+            // 3) 小球 / 托盘上的动作 + 打字窗回车提交 / 关闭
             acts.clear();
             inbox.drain(&mut acts);
             for a in acts.drain(..) {
                 let now = w.now_ms();
                 match a {
-                    UiAction::Confirm => {
+                    Wake::Ui(UiAction::Confirm) => {
                         let c = w.core.on_ui(UiCmd::Confirm, now);
                         w.apply(c);
                     }
-                    UiAction::Cancel => {
+                    Wake::Ui(UiAction::Cancel) => {
                         let c = w.core.on_ui(UiCmd::Cancel, now);
                         w.apply(c);
                     }
-                    UiAction::Stop => {
+                    Wake::Ui(UiAction::Stop) => {
                         let c = w.core.on_ui(UiCmd::Stop, now);
                         w.apply(c);
                     }
-                    UiAction::Pause => {
+                    Wake::Ui(UiAction::TypeInput) => {
+                        // T-041：点小球「输入」→ 打字窗（没开才开）
+                        if !crate::type_box::is_open() {
+                            let c = w.core.on_typebox_opened();
+                            w.apply(c);
+                            let inbox2 = w.inbox.clone();
+                            let root2 = w.root.clone();
+                            std::thread::Builder::new()
+                                .name("handeye-typebox".into())
+                                .spawn(move || open_type_box(inbox2, root2))
+                                .ok();
+                        }
+                    }
+                    Wake::Ui(UiAction::Pause) => {
                         let now_paused = !w.ui.paused.load(Ordering::SeqCst);
                         w.ui.paused.store(now_paused, Ordering::SeqCst);
                         w.note(
@@ -955,8 +1223,16 @@ pub mod win {
                             &format!("paused {} source=ui", now_paused),
                         );
                     }
-                    other => {
+                    Wake::Ui(other) => {
                         w.note(Channel::System, &format!("ui action {:?}", other));
+                    }
+                    Wake::Typed(text) => {
+                        let c = w.core.on_typebox_line(&text, now);
+                        w.apply(c);
+                    }
+                    Wake::TypeClosed => {
+                        let c = w.core.on_typebox_closed();
+                        w.apply(c);
                     }
                 }
             }
@@ -1205,6 +1481,41 @@ pub mod win {
         impl Drop for ComboHook {
             fn drop(&mut self) {
                 self.stop();
+            }
+        }
+    }
+
+    /// T-041：开打字窗（独立线程；回车提交 / 关闭经 Inbox 回到工作线程）。
+    fn open_type_box(inbox: Arc<Inbox<Wake>>, root: PathBuf) {
+        let (done_tx, done_rx) = channel::<()>();
+        let inbox2 = inbox.clone();
+        let on = move |said: crate::type_box::Said| match said {
+            crate::type_box::Said::Line(Some(text)) => {
+                inbox2.push(Wake::Typed(text));
+                let _ = done_tx.send(());
+            }
+            crate::type_box::Said::Line(None) => {
+                inbox2.push(Wake::TypeClosed);
+                let _ = done_tx.send(());
+            }
+            crate::type_box::Said::Room(_) => {}
+        };
+        let sizes = crate::type_box::Sizes {
+            short: 260,
+            long: 520,
+            rows: 5,
+        };
+        match crate::type_box::open((480, 72), sizes, 18.0, on) {
+            Ok((tb, _room)) => {
+                // 等回车 / Esc（回调里发 done）；拿住 TypeBox 不让它被提前 Drop 关掉
+                let _ = done_rx.recv_timeout(Duration::from_secs(600));
+                drop(tb);
+            }
+            Err(e) => {
+                if let Ok(l) = Logger::init(&root) {
+                    let _ = l.log(Channel::System, &format!("typebox open failed {}", e));
+                }
+                inbox.push(Wake::TypeClosed);
             }
         }
     }
@@ -1602,6 +1913,146 @@ mod tests {
         assert!(cmds.contains(&Cmd::Cancel));
         assert!(!cmds.iter().any(|c| matches!(c, Cmd::ToAgent { .. })));
         assert!(!core.is_busy());
+    }
+
+    #[test]
+    fn typebox_takes_three_dictated_sentences_and_enter_sends_three_of_three() {
+        let d = dir("typebox");
+        let log = Logger::init(&d).ok();
+        let mut core = Daemon::new(log);
+        let _ = core.on_typebox_opened();
+        assert!(core.is_typebox_open());
+        let mut puts = 0;
+        for i in 0..3u32 {
+            let t0 = i as u64 * 100;
+            let _ = core.on_hotkey(true, t0);
+            let _ = core.on_mic_opened(t0 + 5);
+            let _ = core.on_hotkey(false, t0 + 50);
+            let cmds = core.on_transcribed(&format!("第{}句", i + 1), t0 + 90);
+            assert!(
+                !cmds.iter().any(|c| matches!(c, Cmd::ToAgent { .. })),
+                "打字窗开着时听写不该直接送 Agent"
+            );
+            if cmds.iter().any(|c| matches!(c, Cmd::ToTypeBox { .. })) {
+                puts += 1;
+            }
+            assert!(!core.is_busy(), "上屏不进任务");
+        }
+        assert_eq!(puts, 3, "说 3 句 → 3 句进窗");
+        assert_eq!(core.stats.typebox_puts, 3);
+        // 回车发出 3 次（每次重新开窗 → 提交）
+        let mut sent = 0;
+        for i in 0..3u32 {
+            let _ = core.on_typebox_opened();
+            let cmds = core.on_typebox_line(&format!("发出去{}", i + 1), 1000 + i as u64 * 100);
+            if cmds.iter().any(|c| matches!(c, Cmd::ToAgent { .. })) {
+                sent += 1;
+            }
+            let _ = core.on_agent_state(crate::agent::State::Done, 1000 + i as u64 * 100 + 50);
+        }
+        assert_eq!(sent, 3, "回车发出 3/3");
+        assert_eq!(core.stats.typebox_lines, 3);
+        // Esc 关窗后，听写恢复直接送 Agent
+        let _ = core.on_typebox_opened();
+        let _ = core.on_typebox_closed();
+        assert!(!core.is_typebox_open());
+        let cmds = core.on_transcribed("打开记事本", 2000);
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::ToAgent { .. })));
+    }
+
+    #[test]
+    fn level_meter_has_readings_3_of_3_and_missing_word_hints_3_of_3() {
+        use crate::level_meter::Hint;
+        // 音量条 3/3 有读数（静音 / 普通 / 大声）
+        let mut core = Daemon::new(None);
+        let mut readings = 0;
+        for peak in [0.0f32, 0.01, 0.3] {
+            for _ in 0..3 {
+                core.level_feed(peak);
+            }
+            let line = core.level_line();
+            if line.contains("音量") && (line.contains("dB") || line.contains("静音")) {
+                readings += 1;
+            }
+        }
+        assert_eq!(readings, 3, "音量条 3/3 有读数");
+        // 丢话检测 3/3：静音 → Silent；太小声 → Quiet；够响但没出字 → Unheard
+        let cases = [
+            (0.0f32, Hint::Silent),
+            (0.001, Hint::Quiet),
+            (0.2, Hint::Unheard),
+        ];
+        let mut hits = 0;
+        for (peak, want) in cases {
+            let mut c = Daemon::new(None);
+            let _ = c.on_hotkey(true, 0);
+            let _ = c.on_mic_opened(1);
+            for _ in 0..20 {
+                c.level_feed(peak);
+            }
+            let _ = c.on_hotkey(false, 5);
+            let cmds = c.on_released_empty(6);
+            let words = cmds
+                .iter()
+                .find_map(|x| match x {
+                    Cmd::Notice(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if words == want.words() {
+                hits += 1;
+            } else {
+                println!("{:?} got {:?}", want, words);
+            }
+        }
+        assert_eq!(hits, 3, "丢话检测 3/3 给人话");
+    }
+
+    #[test]
+    fn laps_six_segments_one_line_per_task_with_all_fields() {
+        // 纯函数：按传入时刻夹齐六段，五段相加等于总长
+        let p = lap_parts(100, Some(110), Some(900), Some(900), Some(1500), 2100);
+        assert_eq!(p, [10, 790, 0, 600, 600, 2000]);
+        assert_eq!(p[0..5].iter().sum::<u64>(), p[5]);
+        // 主循环：一句任务恰好 1 条 laps，字段齐
+        let d = dir("laps");
+        let log = Logger::init(&d).ok();
+        let mut core = Daemon::new(log);
+        let _ = core.on_hotkey(true, 100);
+        let _ = core.on_mic_opened(110);
+        let _ = core.on_hotkey(false, 600);
+        let _ = core.on_transcribed("打开记事本", 900);
+        let _ = core.on_agent_state(crate::agent::State::Executing, 1500);
+        let _ = core.on_agent_state(crate::agent::State::Done, 2100);
+        let run = run_log_text(&d);
+        let lines: Vec<&str> = run
+            .lines()
+            .filter(|l| l.contains("\"event\":\"laps\""))
+            .collect();
+        assert_eq!(lines.len(), 1, "每次任务 1 条 laps：{}", run);
+        let l = lines[0];
+        for k in [
+            "task=voice",
+            "wake_ms=10",
+            "listen_ms=790",
+            "first_word_ms=0",
+            "first_action_ms=600",
+            "execute_ms=600",
+            "total_ms=2000",
+        ] {
+            assert!(l.contains(k), "missing {} in {}", k, l);
+        }
+        // 没到终点（取消了）不记 laps
+        let d2 = dir("laps_cancel");
+        let log2 = Logger::init(&d2).ok();
+        let mut c2 = Daemon::new(log2);
+        let _ = c2.on_hotkey(true, 0);
+        let _ = c2.on_mic_opened(1);
+        let _ = c2.on_hotkey(false, 2);
+        let _ = c2.on_transcribed("打开记事本", 3);
+        let _ = c2.on_ui(UiCmd::Stop, 4);
+        let run2 = run_log_text(&d2);
+        assert!(!run2.contains("\"event\":\"laps\""), "取消的任务不记 laps：{}", run2);
     }
 
     #[test]

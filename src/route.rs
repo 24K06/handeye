@@ -62,6 +62,8 @@ pub enum Routed {
     Pause { ms: u64 },
     /// 任务到此为止。
     Done { text: Option<String> },
+    /// 在屏幕上画一笔标注（框 + 文字），由标注层窗口显示（T-041）。
+    Annotate { text: String, x: i32, y: i32, to_x: i32, to_y: i32 },
     /// 不支持（或参数不行）：refused + 一句人话，不静默丢。
     Refused {
         reason: &'static str,
@@ -83,6 +85,7 @@ impl Routed {
             Routed::OpenApp { .. } => "open_app",
             Routed::Pause { .. } => "pause",
             Routed::Done { .. } => "done",
+            Routed::Annotate { .. } => "annotate",
             Routed::Refused { .. } => "refused",
         }
     }
@@ -213,6 +216,14 @@ pub fn route(act: &Act) -> Routed {
             }
         }
         Act::Done { text } => Routed::Done { text: text.clone() },
+        // —— 标注层（T-041）：屏幕上画一笔（框 + 文字），交给标注层窗口 ——
+        Act::Annotate { text, x, y, to_x, to_y } => Routed::Annotate {
+            text: text.clone(),
+            x: *x,
+            y: *y,
+            to_x: *to_x,
+            to_y: *to_y,
+        },
         // —— 界面 / 上下文类：T-041 / T-042 接；本轮 refused + 人话，不静默丢 ——
         Act::Wait { on } => refused("not_wired", format!("暂不支持 wait {}", wait_name(*on))),
         Act::SwitchDisplay { screen } => {
@@ -224,7 +235,6 @@ pub fn route(act: &Act) -> Routed {
         Act::TakeNote { .. } => refused("not_wired", "暂不支持 take_note 做笔记".to_string()),
         Act::Remember => refused("not_wired", "暂不支持 remember 记偏好".to_string()),
         Act::Reply { .. } => refused("not_wired", "暂不支持 reply 回报".to_string()),
-        Act::Annotate { .. } => refused("not_wired", "暂不支持 annotate 标注".to_string()),
         Act::AskConfirm { .. } => refused("not_wired", "暂不支持 ask_confirm 单独确认".to_string()),
     }
 }
@@ -263,7 +273,7 @@ pub const EXPECTED_ROUTE: [(&str, &str); 29] = [
     ("take_note", "refused"),
     ("remember", "refused"),
     ("reply", "refused"),
-    ("annotate", "refused"),
+    ("annotate", "annotate"),
     ("ask_confirm", "refused"),
     ("done", "done"),
 ];
@@ -289,6 +299,7 @@ mod tests {
         let mut gesture = 0usize;
         let mut direct = 0usize;
         let mut refused_n = 0usize;
+        let mut annotate_n = 0usize;
         for (name, want) in EXPECTED_ROUTE {
             let act = parse(name);
             let r = route(&act);
@@ -297,6 +308,7 @@ mod tests {
             match &r {
                 Routed::Uia { .. } => uia += 1,
                 Routed::Gesture(_) => gesture += 1,
+                Routed::Annotate { .. } => annotate_n += 1,
                 Routed::Refused { reason, words, .. } => {
                     refused_n += 1;
                     assert!(!reason.is_empty(), "{name}: refused 要写原因");
@@ -310,12 +322,14 @@ mod tests {
         assert_eq!(ok, 29, "29/29 有路由");
         assert_eq!(uia, 8, "8 个旧 UIA 动作保持原路");
         assert_eq!(gesture, 4, "双击/右键/拖动/滚轮 4 个动作；长按由 hold 鼠标左键路由而来");
-        assert_eq!(refused_n, 10, "10 个暂不支持（T-041/T-042 接）");
+        assert_eq!(refused_n, 9, "9 个还没接（T-042 接）；annotate 已在 T-041 接上");
+        assert_eq!(annotate_n, 1, "annotate 走标注层");
         assert_eq!(direct, 7, "move/hold/release/hotkey/open_app/pause/done");
     }
 
     #[test]
-    fn ten_unsupported_actions_refused_with_plain_words_10_of_10() {
+    fn ten_unsupported_or_bad_cases_refused_with_plain_words_10_of_10() {
+        // T-041 起 annotate 已接上标注层；剩下 9 个还没接（T-042），再加 1 个坏参数，共 10 例
         let unsupported = [
             "wait",
             "switch_display",
@@ -325,10 +339,9 @@ mod tests {
             "take_note",
             "remember",
             "reply",
-            "annotate",
             "ask_confirm",
         ];
-        assert_eq!(unsupported.len(), 10);
+        assert_eq!(unsupported.len(), 9);
         let mut ok = 0;
         for name in unsupported {
             let r = route(&parse(name));
@@ -347,7 +360,35 @@ mod tests {
                 other => panic!("{name} 应返回 refused，实际 {:?}", other),
             }
         }
+        // 第 10 例：认不出的按键也是 refused + 人话
+        let bad = action::parse_step(&Json::parse(r#"{"kind":"hotkey","keys":"banana"}"#).unwrap()).unwrap();
+        match route(&bad) {
+            Routed::Refused { reason, words, .. } => {
+                assert_eq!(reason, "bad_keys");
+                assert!(!words.is_empty() && words.chars().count() < 40);
+                ok += 1;
+            }
+            other => panic!("bad_keys 应返回 refused，实际 {:?}", other),
+        }
         assert_eq!(ok, 10, "不支持的 10/10 返回 refused 并有人话");
+    }
+
+    #[test]
+    fn annotate_is_routed_to_the_layer_with_text_and_box() {
+        let act = action::parse_step(
+            &Json::parse(r#"{"kind":"annotate","text":"看这里","x":600,"y":80,"to_x":900,"to_y":200}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            route(&act),
+            Routed::Annotate {
+                text: "看这里".to_string(),
+                x: 600,
+                y: 80,
+                to_x: 900,
+                to_y: 200
+            }
+        );
     }
 
     #[test]
@@ -493,7 +534,7 @@ mod tests {
                 assert!(r.refused_words().is_none());
             }
         }
-        for n in ["uia", "gesture", "move", "hold", "release", "hotkey", "open_app", "pause", "done", "refused"] {
+        for n in ["uia", "gesture", "move", "hold", "release", "hotkey", "open_app", "pause", "done", "annotate", "refused"] {
             assert!(seen.contains(n), "路由族 {n} 不见了：{:?}", seen);
         }
     }

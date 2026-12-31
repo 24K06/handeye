@@ -189,9 +189,12 @@ impl BallModel {
         self.done_at = None;
     }
 
-    /// 一句短暂提示（如「设置已更新，请再说一次」）：停在待命，只换状态条上的字。
+    /// 一句短暂提示（如「设置已更新，请再说一次」）：停在待命，只换状态条上的字；
+    /// 正在听的时候提示不打断「在听」状态（T-041 丢话提示）。
     pub fn on_notice(&mut self, text: &str) {
-        self.state = BallState::Idle;
+        if self.state != BallState::Listening {
+            self.state = BallState::Idle;
+        }
         self.detail = Self::clip(text, 20);
         self.done_at = None;
     }

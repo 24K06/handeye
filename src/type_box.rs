@@ -50,11 +50,15 @@ const EM_GETLINECOUNT: u32 = 0x00BA;
 const EM_LINESCROLL: u32 = 0x00B6;
 const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
 const EM_SETRECTNP: u32 = 0x00B4;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
 
 /// 当前还开着几个打字窗（0 或 1）。
 static OPEN: AtomicU32 = AtomicU32::new(0);
 /// 打字窗的窗口句柄（0 = 没开）。
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// 输入框（Edit）句柄（0 = 没开）；T-041 语音听写结果往这里塞。
+static EDIT: AtomicIsize = AtomicIsize::new(0);
 
 const APPEAR: usize = 1;
 const APPEARS_MS: u32 = 110;
@@ -140,6 +144,28 @@ unsafe fn text(edit: HWND) -> String {
         let got = GetWindowTextW(edit, &mut b).max(0) as usize;
         String::from_utf16_lossy(&b[..got]).replace("\r\n", "\n")
     }
+}
+
+/// T-041：把一段字追加进开着的打字窗（语音听写结果上屏）。
+/// 光标先移到末尾再替换选区，等价于追加；返回 true = 塞进去了，false = 打字窗没开。
+pub fn put_text(s: &str) -> bool {
+    let h = EDIT.load(Ordering::Relaxed);
+    if h == 0 || s.is_empty() {
+        return false;
+    }
+    unsafe {
+        let e = HWND(h as *mut _);
+        let len = GetWindowTextLengthW(e).max(0) as isize;
+        SendMessageW(e, EM_SETSEL, Some(WPARAM(len as usize)), Some(LPARAM(len)));
+        let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+        SendMessageW(
+            e,
+            EM_REPLACESEL,
+            Some(WPARAM(1)),
+            Some(LPARAM(w.as_ptr() as isize)),
+        );
+    }
+    true
 }
 
 /// 纯逻辑：一段文字经 UTF-16 通道往返不丢字（Windows Edit 内部就是 UTF-16）。
@@ -339,6 +365,7 @@ pub fn open(
                             let _ = DeleteObject(HGDIOBJ(i.letters.0));
                         }
                         INNER.with(|i| *i.borrow_mut() = None);
+                        EDIT.store(0, Ordering::Relaxed);
                         let _ = WINDOW.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
                         let _ = DestroyWindow(hwnd);
                     }
@@ -436,6 +463,7 @@ unsafe fn make(at: (i32, i32), sizes: Sizes, font: f32, on: Rc<dyn Fn(Said)>) ->
         });
         ROOM.set(Room { long: false, rows: 1, row });
         WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+        EDIT.store(edit.0 as isize, Ordering::Relaxed);
         INNER.with(|slot| *slot.borrow_mut() = Some(i));
         place(
             &inner().unwrap(),

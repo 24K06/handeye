@@ -97,19 +97,25 @@ impl Laps {
     /// 写进日志的一行：`laps task=... wake_ms=.. ... total_ms=..`。没到终点不写。
     pub fn log_line(&self, log: &Logger, task: &str) -> Option<String> {
         let p = self.parts()?;
-        let line = format!(
-            "laps task={} {}={} {}={} {}={} {}={} {}={} {}={}",
-            sanitize(task),
-            SEGMENTS[0], p[0],
-            SEGMENTS[1], p[1],
-            SEGMENTS[2], p[2],
-            SEGMENTS[3], p[3],
-            SEGMENTS[4], p[4],
-            SEGMENTS[5], p[5],
-        );
-        let _ = log.log(Channel::Ai, &line);
-        Some(line)
+        Some(write_log(log, task, p))
     }
+}
+
+/// 用现成的六段毫秒数写一行 `laps` 日志（与 `Laps::log_line` 同一格式）。
+/// T-041：主循环按传入的毫秒时钟自己打点，到终点时用这个落盘。
+pub fn write_log(log: &Logger, task: &str, p: [u64; 6]) -> String {
+    let line = format!(
+        "laps task={} {}={} {}={} {}={} {}={} {}={} {}={}",
+        sanitize(task),
+        SEGMENTS[0], p[0],
+        SEGMENTS[1], p[1],
+        SEGMENTS[2], p[2],
+        SEGMENTS[3], p[3],
+        SEGMENTS[4], p[4],
+        SEGMENTS[5], p[5],
+    );
+    let _ = log.log(Channel::Ai, &line);
+    line
 }
 
 fn sanitize(s: &str) -> String {
