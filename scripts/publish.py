@@ -50,7 +50,10 @@ def die(msg, code=1):
 
 
 def run_cmd(args):
-    p = subprocess.run(args, capture_output=True, text=True)
+    try:
+        p = subprocess.run(args, capture_output=True, text=True)
+    except OSError as e:
+        return 1, "无法执行命令：{}".format(e)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
@@ -370,9 +373,25 @@ def main(argv=None):
     ap.add_argument("--publish", action="store_true")
     ap.add_argument("--notes", default="")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--plan", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
+    if a.plan:
+        print("PUBLISH_PLAN 顺序与校验点：")
+        for line in (
+            "1 正式签名构建 sign_release.ps1（只出正式签名包） → 校验脚本输出的 size/sha256 与文件实际一致",
+            "2 验签 verify_signature.ps1 → 必须 VERIFY_OK；同时用未签名调试包验一次，必须被拒（反例）",
+            "3 单包上传 → 建发布条目 → 传 1 个附件 → 读回附件列表必须正好 1 个且同名；不是 1 就删掉整个条目重建一次",
+            "4 写更新清单 update.json（含格式、显示版、内部号、地址、sha256、字节数、说明、时间）",
+            "5 清单回读 → raw 读回来逐字段比对 6 个字段",
+            "6 下载比对 → 按清单地址下载，字节数与 SHA-256 都必须对上",
+            "7 下载包验签 → 与步骤 2 同一身份",
+            "前置：发布仓已有清单的内部号必须小于本次（只增不减，不覆盖已发号）；地址必须在白名单 https://gitee.com/quartz-lab/B3/",
+        ):
+            print("  " + line)
+        print("PUBLISH_PLAN_OK 未加 --publish 时发布动作数=0")
+        return 0
 
     dry = not a.publish
     if not dry and not a.dry_run and not os.environ.get("GITEE_TOKEN"):
