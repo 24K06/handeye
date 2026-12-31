@@ -731,6 +731,7 @@ impl Driver {
         let want = self.view.want();
         if self.src.as_ref().is_some_and(|(i, _)| *i != want) {
             self.src = None;
+            self.counters.switches.fetch_add(1, Ordering::Relaxed);
         }
         // GDI 兜底期间到点重试 DXGI。
         if self.src.as_ref().is_some_and(|(_, s)| s.kind() == BackendKind::Gdi)
@@ -816,7 +817,7 @@ impl WatchHandle {
     }
 
     pub fn is_active(&self) -> bool {
-        self.shared.is_active()
+        !self.shared.is_stopped() && self.shared.is_active()
     }
 
     pub fn stats(&self) -> Stats {
@@ -1153,15 +1154,22 @@ mod tests {
         let sink = Arc::new(LatestSink::new());
         let counters = Arc::new(Counters::default());
         let ok = Arc::new(AtomicBool::new(true));
-        let mut drv = Driver::new(
-            v,
-            fake_factory(vec![GrabKind::Lost], ok),
-            counters.clone(),
-            sink.clone(),
-            Duration::from_millis(0),
-        );
+        let fac = fake_factory(vec![GrabKind::Lost], ok);
+        let gdi_delivers: Factory = Arc::new(move |d: &Display, _i: usize, dxgi: bool| {
+            if dxgi {
+                fac(d, _i, true)
+            } else {
+                Ok(Box::new(FakeSource {
+                    kind: BackendKind::Gdi,
+                    script: vec![GrabKind::Frame],
+                    at: 0,
+                    display: *d,
+                }) as Box<dyn FrameSource>)
+            }
+        });
+        let mut drv = Driver::new(v, gdi_delivers, counters.clone(), sink.clone(), Duration::from_millis(0));
         assert_eq!(drv.step(None, Instant::now()), Step::Unavailable, "丢链");
-        let _ = drv.step(None, Instant::now()); // 重开，这次是 GDI
+        assert_eq!(drv.step(None, Instant::now()), Step::Delivered, "重开后走 GDI 出帧");
         assert_eq!(drv.source_kind(), Some(BackendKind::Gdi));
         let s = counters.snapshot();
         assert_eq!(s.lost, 1);
