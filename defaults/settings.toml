@@ -12,6 +12,7 @@ api_key_env = "HANDEYE_API_KEY"
 hotkey = "F8"
 listen = "hold"
 wake = "小助手"
+combo = "off"
 
 [stt]
 base = "https://api.openai.com/v1"
