@@ -34,10 +34,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetWindowTextLengthW, GetWindowTextW, GetMessageW, KillTimer, PostMessageW, PostQuitMessage,
+    GetWindowTextLengthW, GetWindowTextW, GetMessageW, KillTimer, PostQuitMessage,
     PostThreadMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, EN_UPDATE, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HWND_TOPMOST,
+    TranslateMessage, EN_UPDATE, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
     IDC_IBEAM, LWA_ALPHA, LoadCursorW, MSG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WA_INACTIVE, WM_ACTIVATE,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN, WM_QUIT, WM_SETFONT, WM_TIMER, WNDCLASSW,

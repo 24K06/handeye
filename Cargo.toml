@@ -31,7 +31,8 @@ windows = { version = "0.101.0", features = [
 ] }
 
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# T-043：TLS 走 Windows 系统自带 schannel（native-tls），不再打包 rustls/ring/根证书，release 体积回 1.0MB 内
+tungstenite = { version = "0.30", features = ["native-tls"] }
 webview2-com = "0.39.1"
 windows62 = { package = "windows", version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }
 
@@ -45,3 +46,4 @@ strip = true
 
 [profile.dev.package.jpeg-encoder]
 opt-level = 3
+

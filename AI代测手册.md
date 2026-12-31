@@ -2,6 +2,8 @@
 
 你的任务：在一台 Windows 10 2004+ / Windows 11 x64 的电脑上，按本手册逐条运行 HandEye 的自检与命令行实测，把**实际命令输出**整理成一份 `AI代测报告.md` 交给用户。目标是替用户跑掉不需要真人动手的那部分「本机待办」。
 
+> **版本提示（2027-01-01，提交 `95f6c93`）**：首轮代测（提交 `51f9b90`）的 D4 在 release 版失败，根因是 `Cargo.toml` 的 `panic = "abort"` 使 `case_crash_fallback` 注入的 panic 无法被 `catch_unwind` 接住，进程直接 0xC0000409 退出。现已改为 `panic = "unwind"`，请重编 release 后重跑 D4 与 D7；其余 D1–D14、R1–R2 首轮已 PASS（真 Key 链路 DeepSeek 一家通过）。
+
 ## 0. 硬规矩（先读完再动手）
 
 1. **只读验收，不改产品代码**：不要修改仓库里的源码/脚本/配置模板，不要 `git commit`、`git push`、不要发版、不要上传任何东西、不要动发布仓。

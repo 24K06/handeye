@@ -647,11 +647,71 @@ impl Logger {
     }
 
     pub fn export(&self, out_dir: &Path) -> std::io::Result<usize> {
+        export_dir(&self.dir, out_dir)
+    }
+}
+
+/// T-043：一键导出诊断快照到 `out_dir`——
+/// `logs/`（诊断登记表里的 run-*.jsonl / crashes.jsonl / system|operation|ai.log / usage / pictures）
+/// + `settings.toml` + `prompts/` 各场景 + `MANIFEST.txt`（清单：文件名、字节数、脱敏规则）。
+/// 返回导出的文件数（不含 MANIFEST）。
+pub fn export_bundle(root: &Path, out_dir: &Path) -> std::io::Result<usize> {
+    fs::create_dir_all(out_dir)?;
+    let mut n = export_dir(&root.join("logs"), &out_dir.join("logs"))?;
+    let settings = root.join("settings.toml");
+    if settings.is_file() {
+        fs::copy(&settings, out_dir.join("settings.toml"))?;
+        n += 1;
+    }
+    let prompts = root.join("prompts");
+    if prompts.is_dir() {
+        fs::create_dir_all(out_dir.join("prompts"))?;
+        for e in fs::read_dir(&prompts)?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".txt") && e.path().is_file() {
+                fs::copy(e.path(), out_dir.join("prompts").join(&name))?;
+                n += 1;
+            }
+        }
+    }
+    // MANIFEST：清单 + 脱敏说明，接手的人不用猜里面有什么
+    let mut man = String::from("handeye 诊断快照\n\n[日志]\n");
+    let mut list: Vec<(String, u64)> = Vec::new();
+    for sub in ["logs", "prompts"] {
+        let d = out_dir.join(sub);
+        if let Ok(rd) = fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let name = format!("{}/{}", sub, e.file_name().to_string_lossy());
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                list.push((name, size));
+            }
+        }
+    }
+    if out_dir.join("settings.toml").is_file() {
+        let size = fs::metadata(out_dir.join("settings.toml")).map(|m| m.len()).unwrap_or(0);
+        list.push(("settings.toml".to_string(), size));
+    }
+    list.sort();
+    for (name, size) in list {
+        man.push_str(&format!("{}\t{} bytes\n", name, size));
+    }
+    man.push_str("\n[脱敏规则]\n");
+    for entry in DIAGNOSTIC_REGISTRY {
+        man.push_str(&format!("{}\t{}\n", entry.file_name, entry.desensitize));
+    }
+    fs::write(out_dir.join("MANIFEST.txt"), man)?;
+    Ok(n)
+}
+
+/// 把日志目录（按诊断登记表）导出到 `out_dir`。T-043：导出逻辑抽成自由函数，
+/// 让「一键导出快照」不必先建 Logger（不额外生成运行日志文件）。
+pub fn export_dir(dir: &Path, out_dir: &Path) -> std::io::Result<usize> {
+    {
         fs::create_dir_all(out_dir)?;
         let mut files: Vec<PathBuf> = Vec::new();
         for entry in DIAGNOSTIC_REGISTRY {
             if entry.file_name.contains('*') {
-                for path in run_logs(&self.dir) {
+                for path in run_logs(dir) {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         if entry_matches(entry.file_name, name) {
                             files.push(path);
@@ -662,7 +722,7 @@ impl Logger {
             }
             for suffix in ["", ".1", ".2", ".3"] {
                 let name = format!("{}{}", entry.file_name, suffix);
-                let src = self.dir.join(&name);
+                let src = dir.join(&name);
                 if src.is_file() {
                     files.push(src);
                 }
@@ -1089,5 +1149,56 @@ mod tests {
         assert_eq!(crate::scan_text_for_credentials(&all), 0, "凭证扫描命中不为 0");
         assert!(all.matches("[REDACTED]").count() >= 20, "每条至少脱敏 1 处");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn export_bundle_takes_run_logs_crashes_settings_and_prompts() {
+        let root = folder("bundle");
+        // 日志：运行日志 + 崩溃 + 三类分文件
+        let l = Logger::start(&root.join("logs"), LogConfig::default()).unwrap();
+        l.log(Channel::System, "hello system").unwrap();
+        drop(l);
+        fs::write(
+            root.join("logs").join("crashes.jsonl"),
+            "{\"at\":\"t\",\"thread\":\"main\",\"place\":\"x\",\"what\":\"boom\"}\n",
+        )
+        .unwrap();
+        // 设置 + 提示词
+        fs::write(root.join("settings.toml"), "[model]\nbase = \"x\"\n").unwrap();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(root.join("prompts").join("system.txt"), "SYS {{case}}").unwrap();
+        fs::write(root.join("prompts").join("notes.txt"), "NOTES").unwrap();
+        // 无关文件不该进包
+        fs::write(root.join("prompts").join("junk.bin"), "junk").unwrap();
+
+        let out = root.join("snapshot");
+        let n = export_bundle(&root, &out).unwrap();
+        assert!(n >= 4, "导出文件数 {}", n);
+        let logs: Vec<String> = fs::read_dir(out.join("logs"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            logs.iter().any(|f| f.starts_with("run-") && f.ends_with(".jsonl")),
+            "缺运行日志：{:?}",
+            logs
+        );
+        assert!(logs.iter().any(|f| f == "crashes.jsonl"), "缺崩溃记录：{:?}", logs);
+        assert!(logs.iter().any(|f| f == "system.log"), "缺 system.log：{:?}", logs);
+        assert!(out.join("settings.toml").is_file(), "缺设置");
+        assert!(out.join("prompts").join("system.txt").is_file(), "缺提示词");
+        assert!(out.join("prompts").join("notes.txt").is_file());
+        assert!(!out.join("prompts").join("junk.bin").exists(), "非 .txt 不进包");
+        let man = fs::read_to_string(out.join("MANIFEST.txt")).unwrap();
+        for want in ["run-", "crashes.jsonl", "settings.toml", "prompts/system.txt", "[脱敏规则]"] {
+            assert!(man.contains(want), "MANIFEST 缺 {}：{}", want, man);
+        }
+        // 空 root（没设置没提示词）也能导出：只给日志与清单
+        let empty = folder("bundle_empty");
+        let out2 = empty.join("snapshot");
+        let _ = export_bundle(&empty, &out2).unwrap_or(0);
+        assert!(out2.join("MANIFEST.txt").is_file());
+        assert!(!out2.join("settings.toml").exists(), "没有设置就不该有设置文件");
     }
 }

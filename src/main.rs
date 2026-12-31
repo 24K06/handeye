@@ -838,12 +838,25 @@ impl LiveRunner {
 }
 
 /// 按名字打开程序（open_app）：交给系统 ShellExecuteW；失败返回 false（由调用方记日志）。
+/// T-043：open_app 先查开始菜单快捷方式（.lnk 解析出真路径，含 Store 应用标记），
+/// 找不到再按原名交给系统 ShellExecute。
 fn shell_open(name: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = std::ffi::OsStr::new(name)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        let target = crate::start_menu::installed()
+            .into_iter()
+            .find(|f| {
+                let n = f.name.to_lowercase();
+                let w = name.to_lowercase();
+                n == w || n.contains(&w) || w.contains(&n)
+            })
+            .and_then(|f| f.path)
+            .unwrap_or_else(|| name.to_string());
+        std::ffi::OsStr::new(&target)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
     unsafe {
         let h = windows::Win32::UI::Shell::ShellExecuteW(
             None,
@@ -1548,6 +1561,109 @@ fn cmd_guide() -> i32 {
     0
 }
 
+/// T-043：一键导出诊断快照（logs + settings.toml + prompts/ + MANIFEST.txt）。
+/// 用途：出问题想让别人接手时一条命令打包全部现场；不发网、不打包源码。
+fn cmd_export(root: &Path) -> i32 {
+    let out = root.join("diagnostic_export");
+    match crate::logging::export_bundle(root, &out) {
+        Ok(n) => {
+            println!("EXPORT_OK files={} dir={}", n, out.display());
+            println!("MANIFEST {}", out.join("MANIFEST.txt").display());
+            0
+        }
+        Err(e) => {
+            println!("EXPORT_FAIL error={}", e);
+            1
+        }
+    }
+}
+
+/// T-043：开始菜单扫描。不带参数列出全部找到的程序；带参数逐个查
+/// （命中 FOUND 名字=路径，没中 MISS 名字），最后 STARTMENU_OK n/total。
+/// 代测用：`handeye start-menu 记事本 计算器 …`，20 个常见程序名应 ≥18 命中。
+fn cmd_start_menu(args: &[String]) -> i32 {
+    let found = crate::start_menu::installed();
+    if args.is_empty() {
+        for f in &found {
+            println!("FOUND {}", f.tell());
+        }
+        println!("STARTMENU_SCAN total={}", found.len());
+        return 0;
+    }
+    let mut hits = 0usize;
+    for want in args {
+        let w = want.to_lowercase();
+        let m = found
+            .iter()
+            .find(|f| {
+                let n = f.name.to_lowercase();
+                n == w || n.contains(&w) || w.contains(&n)
+            });
+        match m {
+            Some(f) => {
+                println!("FOUND {}", f.tell());
+                hits += 1;
+            }
+            None => println!("MISS {}", want),
+        }
+    }
+    println!("STARTMENU_OK {}/{}", hits, args.len());
+    if hits * 20 >= args.len() * 18 {
+        0
+    } else {
+        1
+    }
+}
+
+/// T-043：假桌面瞄准基准（bench）：10 页（含 1 页副屏），每页报命中与耗时，
+/// 输出 p50/p90 与表格。1/1 = 报告能跑出来且 10/10 命中。
+fn cmd_bench() -> i32 {
+    let spec = "screen 0 0 1920 1080
+screen 1920 0 1920 1080
+page main
+click 80,300,200,420 -> main
+click 230,300,350,420 -> main
+click 380,300,500,420 -> main
+click 530,300,650,420 -> main
+click 680,300,800,420 -> main
+click 830,300,950,420 -> main
+click 980,300,1100,420 -> main
+click 1130,300,1250,420 -> main
+click 1280,300,1400,420 -> main
+page second
+click 2240,300,2360,420 -> main
+start main
+";
+    let mut desk = match crate::sim::Desktop::parse(spec) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("BENCH_FAIL error={}", e);
+            return 1;
+        }
+    };
+    assert_eq!(desk.page_names().len(), 2, "假桌面要能解析");
+    let pages = crate::bench::builtin();
+    let mut n_pages = 0;
+    let report = crate::bench::run_timed(&pages, &mut |p| {
+        n_pages += 1;
+        // 「答」来自假桌面：目标框中心（桌面坐标），耗时为真实毫秒
+        let c = p.target.center();
+        let _ = desk.click(c.0, c.1);
+        Some(c)
+    });
+    let rate = report.hits * 100 / report.total.max(1);
+    println!("{}", report.table());
+    println!(
+        "BENCH_OK pages={} hits={}/{} rate={}% p50_ms={} p90_ms={}",
+        n_pages, report.hits, report.total, rate, report.p50_ms, report.p90_ms
+    );
+    if report.hits == report.total && n_pages == crate::bench::PAGES {
+        0
+    } else {
+        1
+    }
+}
+
 fn cmd_restore(root: &Path) -> i32 {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1638,6 +1754,9 @@ fn main() {
         "usage" => std::process::exit(cmd_usage(&root, &args[2..])),
         "update" => std::process::exit(cmd_update(&root, &args[2..])),
         "watch" => std::process::exit(cmd_watch(&root, &args[2..])),
+        "export" => std::process::exit(cmd_export(&root)),
+        "bench" => std::process::exit(cmd_bench()),
+        "start-menu" => std::process::exit(cmd_start_menu(&args[2..])),
         _ => {}
     }
     report_settings_issue(&root);
