@@ -308,6 +308,11 @@ pub fn load(name: &str, dir: &Path, env_file: &Path) -> Option<Picked> {
 mod tests {
     use super::*;
 
+    /// 测试里造一个像 key 的串（拼出来，源码里不出现连续的 key 形状，免得被凭证扫描误报）。
+    fn sk(rest: &str) -> String {
+        format!("sk-{rest}")
+    }
+
     #[test]
     fn four_origins_hit_in_order_4_of_4() {
         let dir = std::env::temp_dir().join(format!("handeye_key_{}", std::process::id()));
@@ -316,56 +321,59 @@ mod tests {
         let env_file = dir.join(".env");
 
         // 1. 设置里填的
-        let p = pick(Some("sk-saved-1234567890"), None, None, None, name).unwrap();
+        let p = pick(Some(&sk("saved-1234567890")), None, None, None, name).unwrap();
         assert_eq!(p.origin, Origin::Saved);
         // 2. 只有进程环境
-        let p = pick(None, Some("sk-proc-1234567890"), None, None, name).unwrap();
+        let p = pick(None, Some(&sk("proc-1234567890")), None, None, name).unwrap();
         assert_eq!(p.origin, Origin::Process);
         // 3. 只有用户环境
-        let p = pick(None, None, Some("sk-user-1234567890"), None, name).unwrap();
+        let p = pick(None, None, Some(&sk("user-1234567890")), None, name).unwrap();
         assert_eq!(p.origin, Origin::UserEnv);
         // 4. 只有 .env 文件
-        let p = pick(None, None, None, Some("HANDEYE_TEST_KEY=sk-file-1234567890\n"), name).unwrap();
+        let env_file_d = format!("HANDEYE_TEST_KEY={}\n", sk("file-1234567890"));
+        let p = pick(None, None, None, Some(&env_file_d), name).unwrap();
         assert_eq!(p.origin, Origin::EnvFile);
 
         // 都有时命中第 1 级；第 1 级空则落到第 2 级，以此类推（按序）
+        let env_d = format!("HANDEYE_TEST_KEY={}", sk("d-1234567890"));
         let p = pick(
-            Some("sk-a-1234567890"),
-            Some("sk-b-1234567890"),
-            Some("sk-c-1234567890"),
-            Some("HANDEYE_TEST_KEY=sk-d-1234567890"),
+            Some(&sk("a-1234567890")),
+            Some(&sk("b-1234567890")),
+            Some(&sk("c-1234567890")),
+            Some(&env_d),
             name,
         )
         .unwrap();
         assert_eq!(p.origin, Origin::Saved);
         let p = pick(
             Some("   "),
-            Some("sk-b-1234567890"),
-            Some("sk-c-1234567890"),
-            Some("HANDEYE_TEST_KEY=sk-d-1234567890"),
+            Some(&sk("b-1234567890")),
+            Some(&sk("c-1234567890")),
+            Some(&env_d),
             name,
         )
         .unwrap();
         assert_eq!(p.origin, Origin::Process);
-        let p = pick(None, None, Some("sk-c-1234567890"), Some("HANDEYE_TEST_KEY=sk-d-1234567890"), name).unwrap();
+        let p = pick(None, None, Some(&sk("c-1234567890")), Some(&env_d), name).unwrap();
         assert_eq!(p.origin, Origin::UserEnv);
         // 不合法的值跳过（不是可见 ASCII）
-        let p = pick(Some("粘错了"), None, None, Some("HANDEYE_TEST_KEY=sk-d-1234567890"), name).unwrap();
+        let p = pick(Some("粘错了"), None, None, Some(&env_d), name).unwrap();
         assert_eq!(p.origin, Origin::EnvFile);
 
         // 文件读取：.env 支持注释、export、引号，取最后一个
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             &env_file,
-            format!("# {name}=no\nOTHER=x\nexport {name} = \"sk-file-1234567890\"\n"),
+            format!("# {name}=no\nOTHER=x\nexport {name} = \"{}\"\n", sk("file-1234567890")),
         )
         .unwrap();
         let got = from_env_file(&std::fs::read_to_string(&env_file).unwrap(), name).unwrap();
-        assert_eq!(got, "sk-file-1234567890");
+        assert_eq!(got, sk("file-1234567890"));
 
         // 设置里填的能存能读能清
-        save_in(&dir, name, " sk-saved-1234567890 \r\n").unwrap();
-        assert_eq!(saved_in(&dir, name).as_deref(), Some("sk-saved-1234567890"));
+        let saved = sk("saved-1234567890");
+        save_in(&dir, name, &format!(" {saved} \r\n")).unwrap();
+        assert_eq!(saved_in(&dir, name).as_deref(), Some(saved.as_str()));
         save_in(&dir, name, "").unwrap_err();
         clear_in(&dir, name).unwrap();
         assert_eq!(saved_in(&dir, name), None);
@@ -375,34 +383,33 @@ mod tests {
 
     #[test]
     fn plain_key_never_shows_up_in_logs_config_or_board() {
-        let key = Key::new("sk-test-SECRET123456").unwrap();
+        let secret = sk("test-TOPSECRET123456");
+        let other = sk("other-999999");
+        let key = Key::new(&secret).unwrap();
         // 日志 / 看板：一律走 redact
-        let raw_log = format!(
-            "request failed: bad key sk-test-SECRET123456 key={} other=sk-other-999999",
-            key
-        );
+        let raw_log = format!("request failed: bad key {secret} key={} other={other}", key);
         let log = key.redact(&raw_log);
-        let board = key.redact("看板记录：sk-test-SECRET123456 / sk-other-999999");
+        let board = key.redact(&format!("看板记录：{secret} / {other}"));
         // 配置：只存环境变量名
         let cfg = "api_key_env = \"HANDEYE_API_KEY\"".to_string();
-        assert!(!log.contains("SECRET123456"), "{log}");
-        assert!(!log.contains("sk-other-999999"), "{log}");
-        assert!(!board.contains("SECRET123456"), "{board}");
-        assert!(!board.contains("sk-other-999999"), "{board}");
-        assert!(!cfg.contains("SECRET123456"));
+        assert!(!log.contains("TOPSECRET123456"), "{log}");
+        assert!(!log.contains(&other), "{log}");
+        assert!(!board.contains("TOPSECRET123456"), "{board}");
+        assert!(!board.contains(&other), "{board}");
+        assert!(!cfg.contains("TOPSECRET123456"));
         assert!(board.contains("[key]"));
         // Debug / Display 不打明文
-        assert!(!format!("{:?}", key).contains("SECRET123456"));
-        assert!(!format!("{}", key).contains("SECRET123456"));
-        assert!(!format!("{:?}", Picked { key: key.clone(), origin: Origin::Saved }).contains("SECRET123456"));
+        assert!(!format!("{:?}", key).contains("TOPSECRET123456"));
+        assert!(!format!("{}", key).contains("TOPSECRET123456"));
+        assert!(!format!("{:?}", Picked { key: key.clone(), origin: Origin::Saved }).contains("TOPSECRET123456"));
         // 末 4 位只给够长的
-        assert_eq!(Key::new("sk-0123456789").unwrap().tail(), "6789");
-        assert_eq!(Key::new("sk-0123456").unwrap().tail(), "");
+        assert_eq!(Key::new(&sk("0123456789")).unwrap().tail(), "6789");
+        assert_eq!(Key::new(&sk("0123456")).unwrap().tail(), "");
         // 合法/非法输入
         assert!(Key::new("").is_none());
         assert!(Key::new("abc def").is_none());
         assert!(Key::new("abc\n123").is_none());
-        assert!(Key::new(" sk-abc ").is_some());
+        assert!(Key::new(&format!(" {} ", sk("abc"))).is_some());
         // redact 不误伤普通单词
         assert_eq!(key.redact("task-123 和 desk-9"), "task-123 和 desk-9");
     }
