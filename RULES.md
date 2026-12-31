@@ -2,6 +2,11 @@
 
 > 与 `AGENTS.md` 同效；新增规矩一律同步进本文件与 `AGENTS.md`，不散落在对话里。
 
+
+## 本会话专属红线（用户 2026-12-31 指定，必守）
+1. **每做完一个阶段必须四路同步**：一个阶段（或任务）收口后，必须把同一状态同步到四处：① Git 源码仓（Gitee `lv06/handeye` 与 GitHub `24K06/handeye` 同提交）② 项目云空间 `HandEye-源码/` ③ 服务器 ops 看板（状态 / 运行记录 / 交接）④ 项目自带待办看板；四处一致才算阶段完成，缺一处不算。
+2. **先读参考项目再读写我们自己的**：每次读或写我们自己项目的代码/文档前，必须先读一遍参考项目 **SayHand** 对应模块源码，读透了再写；没读透不写。
+
 ## 开工前（没读完不许动手）
 1. 连上看板 MCP 读全第一屏：`list_projects` → `read_status` → `read_agents` → `read_rules` → `read_decisions` → `read_handover` → `read_runs` → `read_src_changes` → `read_board`/`read_item` → `read_project_location` → `read_handover_readiness`。
 2. 源码位置未填先向用户拿真实仓库地址、`set_project_location` 补上，**绝不猜仓库地址**。
