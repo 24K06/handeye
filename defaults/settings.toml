@@ -26,3 +26,10 @@ fps = 30
 [image]
 quality = "standard"
 long_side = 1568
+
+# 多服务商（可选）：每家一段 [services.<代号>]，可填 name / url / key_env / model / speech_model
+# [services.openrouter]
+# name = "OpenRouter"
+# url = "https://openrouter.ai/api/v1"
+# key_env = "OPENROUTER_API_KEY"
+# model = "qwen/qwen3-vl-30b"

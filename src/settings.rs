@@ -40,6 +40,13 @@ fps = 30
 [image]
 quality = \"standard\"
 long_side = 1568
+
+# 多服务商（可选）：每家一段 [services.<代号>]，可填 name / url / key_env / model / speech_model
+# [services.openrouter]
+# name = \"OpenRouter\"
+# url = \"https://openrouter.ai/api/v1\"
+# key_env = \"OPENROUTER_API_KEY\"
+# model = \"qwen/qwen3-vl-30b\"
 ";
 
 pub const GUIDE_TEXT: &str = "\
@@ -78,6 +85,8 @@ pub struct Settings {
     pub image_quality: crate::crops::ImageQuality,
     /// 通用服务方长边上限（[image] long_side，256–4096，默认 1568）。
     pub image_long_side: u32,
+    /// 多服务商（[services.<代号>] 段，可空）。
+    pub services: Vec<crate::services::Service>,
 }
 
 impl Default for Settings {
@@ -99,6 +108,7 @@ impl Default for Settings {
             fps: crate::watch::DEFAULT_FPS,
             image_quality: crate::crops::ImageQuality::Standard,
             image_long_side: crate::crops::SIDE_LIMIT,
+            services: Vec::new(),
         }
     }
 }
@@ -140,6 +150,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
         }
     };
     let known_sections = ["budget", "model", "voice", "stt", "screen", "image"];
+    let mut svc_text = String::new();
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
         let l = raw.trim();
@@ -148,9 +159,20 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
         }
         if l.starts_with('[') && l.ends_with(']') {
             section = l[1..l.len() - 1].trim().to_string();
+            if section.starts_with("services.") {
+                // 多服务商段交给 services::parse_services 统一读，不在这里逐项校验
+                svc_text.push_str(l);
+                svc_text.push('\n');
+                continue;
+            }
             if !known_sections.contains(&section.as_str()) {
                 note_issue(lineno, &section, "", "未知配置段", &mut issue);
             }
+            continue;
+        }
+        if section.starts_with("services.") {
+            svc_text.push_str(l);
+            svc_text.push('\n');
             continue;
         }
         let (k, v) = match l.split_once('=') {
@@ -258,6 +280,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             _ => note_issue(lineno, &section, k, "未知配置项", &mut issue),
         }
     }
+    s.services = crate::services::parse_services(&svc_text);
     (s, issue)
 }
 
@@ -388,6 +411,23 @@ mod tests {
         let (s, issue) = parse_settings("[image]\nquality = \"original\"\n");
         assert!(issue.is_none());
         assert_eq!(s.image_quality, crate::crops::ImageQuality::Original);
+    }
+
+    #[test]
+    fn services_sections_are_parsed_from_settings() {
+        let (s, issue) = parse_settings(
+            "[services.openrouter]\nname = \"OpenRouter\"\nurl = \"https://openrouter.ai/api/v1\"\nmodel = \"qwen/qwen3-vl\"\n",
+        );
+        assert!(issue.is_none(), "{:?}", issue);
+        assert_eq!(s.services.len(), 1);
+        assert_eq!(s.services[0].id, "openrouter");
+        assert_eq!(s.services[0].name, "OpenRouter");
+        assert_eq!(s.services[0].url, "https://openrouter.ai/api/v1");
+        assert_eq!(s.services[0].key_env, "HANDEYE_KEY_OPENROUTER");
+        assert_eq!(s.services[0].model, "qwen/qwen3-vl");
+        // 没有 services 段时为空
+        let (s, _) = parse_settings("[budget]\nmax_steps = 5\n");
+        assert!(s.services.is_empty());
     }
 
     #[test]
