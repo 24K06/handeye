@@ -5,6 +5,7 @@ mod crash;
 mod executor;
 mod fault;
 mod frame;
+mod frame_history;
 mod gate;
 mod input_hook;
 mod listener;

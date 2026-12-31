@@ -29,6 +29,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Security_Cryptography",
 ] }
 
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 webview2-com = "0.39.1"
 windows62 = { package = "windows", version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }
 
@@ -38,3 +39,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
