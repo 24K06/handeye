@@ -1,3 +1,4 @@
+mod action;
 mod agent;
 mod annotate;
 mod annotate_window;
