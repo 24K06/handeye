@@ -19,22 +19,23 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, CreateFontW, DEFAULT_CHARSET, DeleteObject, GetDC,
     GetStockObject, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, OUT_DEFAULT_PRECIS,
-    ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT,
-    HGDIOBJ, SIZE, TEXTMETRICW, TRANSPARENT, WHITE_BRUSH,
+    ReleaseDC, SelectObject, SetBkColor, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
+    TEXTMETRICW, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SendInput, INPUT, INPUT_MOUSE, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    GetKeyState, SendInput, SetFocus, INPUT, INPUT_MOUSE, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
     GetWindowTextLengthW, GetWindowTextW, GetMessageW, KillTimer, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassW, SendMessageW, SetFocus, SetForegroundWindow,
+    PostThreadMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     TranslateMessage, EN_UPDATE, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HWND_TOPMOST,
     IDC_IBEAM, LWA_ALPHA, LoadCursorW, MSG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
