@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, LineTo,
-    MoveToEx, SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_TOP, HDC, HGDIOBJ,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    InvalidateRect, LineTo, MoveToEx, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
+    DT_SINGLELINE, DT_TOP, HDC, HGDIOBJ, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, InvalidateRect, PostMessageW, PostQuitMessage, RegisterClassExW,
+    GetSystemMetrics, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_COLORKEY, MSG, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WDA_NONE, WM_APP,
