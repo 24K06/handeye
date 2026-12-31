@@ -32,7 +32,7 @@ fn words(s: &str) -> Vec<String> {
 /// Whole utterance is a plain yes.
 pub fn is_confirm(utterance: &str) -> bool {
     let c = clean(utterance);
-    let c = c.trim_start_matches(['嗯', '好', '对', '我', '是', '的']);
+    let c = c.trim_start_matches(['嗯', '对', '我', '是', '的']);
     if c.starts_with("确认") {
         let rest = &c["确认".len()..];
         if matches!(
@@ -95,7 +95,8 @@ pub fn classify(utterance: &str) -> VoiceCommand {
     if utterance.trim().is_empty() {
         return VoiceCommand::None;
     }
-    if is_correction(utterance) && !is_stop(utterance) && !is_refuse(utterance) && !is_confirm(utterance) {
+    let short = clean(utterance).chars().count() <= 12;
+    if short && is_correction(utterance) && !is_stop(utterance) && !is_refuse(utterance) && !is_confirm(utterance) {
         return VoiceCommand::Correct;
     }
     if is_stop(utterance) {
