@@ -134,6 +134,21 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// 现在的时间戳（`YYYY-MM-DDTHH:MM:SSZ`，UTC）。其他模块落盘时间用。
+pub fn now_stamp() -> String {
+    stamp(now_secs())
+}
+
+/// 时间戳的日期部分（自 1970-01-01 的天数）。
+pub fn day_of_stamp(s: &str) -> Option<i64> {
+    parse_day(s)
+}
+
+/// 今天的天数（自 1970-01-01）。
+pub fn today_day() -> i64 {
+    day_of(now_secs())
+}
+
 /// 自 1970-01-01 的天数 → 年、月、日。
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
