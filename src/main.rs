@@ -1,17 +1,25 @@
+mod agent;
 mod capture;
 mod executor;
 mod gate;
 mod input_hook;
 mod logging;
+mod mic;
+mod png;
 mod pointer_lease;
 mod snapshot;
 mod uia;
+mod wire;
 
+use agent::{Agent, AgentEvent, Budget, StepOutcome, StepRunner};
 use logging::{Channel, Logger, MAX_FILE_BYTES};
 use snapshot::{FrameStatus, Senser, SenseConfig, UiaChannel};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::sync::Arc;
+use wire::{ActionStep, StreamState, Transport, WireConfig};
 
 /// Serializes tests that touch the real desktop (foreground window / GDI object counts).
 #[cfg(test)]
@@ -347,6 +355,568 @@ fn selftest(base: &Path) -> i32 {
     0
 }
 
+// ---------- T-009 CLI: settings / check / run / mic / prompt / guide / restore ----------
+
+pub const DEFAULT_SETTINGS_TEXT: &str = "\
+# HandEye settings（可改，重启生效）
+[budget]
+max_steps = 20
+max_ms = 120000
+
+[model]
+base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
+model = \"qwen-vl-max\"
+api_key_env = \"HANDEYE_API_KEY\"
+";
+
+pub const GUIDE_TEXT: &str = "\
+HandEye 使用引导（v0.0.1）
+1. 对着麦克风说你要做什么，程序读取当前窗口控件树，必要时截图，交给模型规划。
+2. 说「不对 / 算了」立即作废还没执行的步骤；连按两次 Esc 或点停止按钮马上停下并松开按住的键。
+3. 发送 / 删除 / 付款这类高危动作一定会先问你，确认后才动手。
+4. 想先看它打算怎么做：运行 handeye run \"你的话\"（演练，只打印动作，不碰鼠标键盘）；
+   加 --execute 才真正操作。
+5. 模型 Key 从环境变量读取（见 settings.toml 的 api_key_env），不写进程序与日志。
+6. 改乱了配置：运行 handeye restore 恢复默认，改过的文件会先自动备份。
+";
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub max_steps: usize,
+    pub max_ms: u64,
+    pub base: String,
+    pub model: String,
+    pub api_key_env: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_steps: agent::DEFAULT_MAX_STEPS,
+            max_ms: agent::DEFAULT_MAX_MS,
+            base: WireConfig::default().base,
+            model: WireConfig::default().model,
+            api_key_env: WireConfig::default().api_key_env,
+        }
+    }
+}
+
+pub fn load_settings(root: &Path) -> Settings {
+    let mut s = Settings::default();
+    let text = match fs::read_to_string(root.join("settings.toml")) {
+        Ok(t) => t,
+        Err(_) => return s,
+    };
+    let mut section = String::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with('[') && l.ends_with(']') {
+            section = l[1..l.len() - 1].trim().to_string();
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            match (section.as_str(), k) {
+                ("budget", "max_steps") => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        if n > 0 {
+                            s.max_steps = n;
+                        }
+                    }
+                }
+                ("budget", "max_ms") => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        if n > 0 {
+                            s.max_ms = n;
+                        }
+                    }
+                }
+                ("model", "base") => s.base = v.to_string(),
+                ("model", "model") => s.model = v.to_string(),
+                ("model", "api_key_env") => s.api_key_env = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    s
+}
+
+pub fn load_prompt(root: &Path) -> String {
+    fs::read_to_string(root.join("prompts").join("system.txt"))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| wire::SYSTEM_PROMPT.to_string())
+}
+
+/// Count plaintext-credential-looking fragments in a text (redacted markers excluded).
+pub fn scan_text_for_credentials(text: &str) -> usize {
+    const KEYS: [&str; 12] = [
+        "sk-",
+        "github_pat_",
+        "ghp_",
+        "bearer ",
+        "token=",
+        "token:",
+        "password=",
+        "password:",
+        "api_key=",
+        "api_key:",
+        "secret=",
+        "secret:",
+    ];
+    let mut hits = 0;
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        for key in KEYS {
+            let mut from = 0;
+            while let Some(p) = lower[from..].find(key) {
+                let at = from + p;
+                let after = lower[at + key.len()..].trim_start_matches([' ', '\t', '"']);
+                if !after.starts_with("[redacted]") {
+                    hits += 1;
+                }
+                from = at + key.len();
+            }
+        }
+    }
+    hits
+}
+
+fn scan_logs(root: &Path) -> usize {
+    let dir = root.join("logs");
+    let mut hits = 0;
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if let Ok(t) = fs::read_to_string(e.path()) {
+                hits += scan_text_for_credentials(&t);
+            }
+        }
+    }
+    hits
+}
+
+fn cmd_check(root: &Path) -> i32 {
+    let mut ok = 0;
+    let mut fail = 0;
+    let base = env::temp_dir();
+    if selftest(&base) == 0 {
+        ok += 1;
+    } else {
+        fail += 1;
+    }
+    let s = load_settings(root);
+    if s.max_steps > 0 && s.max_ms > 0 {
+        ok += 1;
+    } else {
+        fail += 1;
+    }
+    let prompt = load_prompt(root);
+    if !prompt.trim().is_empty() {
+        ok += 1;
+    } else {
+        fail += 1;
+    }
+    if s.base.starts_with("http") {
+        ok += 1;
+    } else {
+        fail += 1;
+    }
+    let hits = scan_logs(root);
+    if hits == 0 {
+        ok += 1;
+    } else {
+        fail += 1;
+    }
+    if !GUIDE_TEXT.trim().is_empty() {
+        ok += 1;
+    } else {
+        fail += 1;
+    }
+    let logger = Logger::init(root).ok();
+    if let Some(l) = &logger {
+        let _ = l.log(
+            Channel::System,
+            &format!("check ok={} fail={} secret_hits={}", ok, fail, hits),
+        );
+    }
+    println!("CHECK ok={} fail={} secret_hits={}", ok, fail, hits);
+    if fail == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+struct LiveRunner {
+    exec: executor::Executor,
+    senser: Senser,
+    live: executor::LiveSource,
+    feed: input_hook::ChannelFeed,
+    prior: Option<snapshot::Snapshot>,
+    dry_run: bool,
+    log: Option<Logger>,
+}
+
+impl StepRunner for LiveRunner {
+    fn execute(&mut self, step: &ActionStep) -> StepOutcome {
+        let line = step.one_line();
+        if self.dry_run {
+            println!("ACTION {}", line);
+            if let Some(l) = &self.log {
+                let _ = l.log(Channel::Operation, &format!("dry_run action {}", line));
+            }
+            return StepOutcome::Done;
+        }
+        let req = gate::ActionRequest::new(step.kind, step.target.clone());
+        let snap = self.senser.collect();
+        let expected_hwnd = snap.window.as_ref().map(|w| w.hwnd).unwrap_or(0);
+        let occluders = snap
+            .window
+            .as_ref()
+            .map(|w| gate::obstructing_rects(w.hwnd))
+            .unwrap_or_default();
+        let dec = gate::decide(&gate::GateInput {
+            snapshot: &snap,
+            prior: self.prior.as_ref(),
+            expected_hwnd,
+            occluders: &occluders,
+            request: &req,
+        });
+        // The agent already asked the human for high-risk steps; non-high-risk steps were
+        // chosen by the model after a NeedModel decision, so both are allowed to execute here.
+        let effective = if req.high_risk() {
+            gate::GateDecision {
+                outcome: gate::GateOutcome::RequireConfirm {
+                    target_index: dec.target_index,
+                },
+                failed: dec.failed.clone(),
+                target_index: dec.target_index,
+                matched: dec.matched,
+                high_risk: true,
+            }
+        } else {
+            gate::GateDecision {
+                outcome: gate::GateOutcome::SkipModel {
+                    target_index: dec.target_index.unwrap_or(0),
+                },
+                failed: dec.failed.clone(),
+                target_index: dec.target_index,
+                matched: dec.matched,
+                high_risk: false,
+            }
+        };
+        let out = self.exec.execute(
+            &effective,
+            &req,
+            &snap,
+            Some(gate::ConfirmOutcome::Confirmed),
+            step.text.as_deref(),
+            &mut self.live,
+            &mut self.feed,
+        );
+        self.prior = Some(snap);
+        println!("EXEC {}", out.summary());
+        if let Some(l) = &self.log {
+            let _ = l.log(Channel::Operation, &format!("exec {}", out.summary()));
+        }
+        match out {
+            executor::ExecOutcome::Done { .. } => StepOutcome::Done,
+            executor::ExecOutcome::Aborted { reason, .. } => {
+                StepOutcome::Aborted(reason.code().to_string())
+            }
+            executor::ExecOutcome::NotExecuted { .. } => {
+                StepOutcome::NotExecuted("not_executed".to_string())
+            }
+            _other => StepOutcome::Skipped,
+        }
+    }
+}
+
+fn cmd_run(root: &Path, args: &[String]) -> i32 {
+    let mut execute = false;
+    let mut mock: Option<String> = None;
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--execute" | "-x" => execute = true,
+            "--mock" => {
+                i += 1;
+                if i < args.len() {
+                    mock = Some(args[i].clone());
+                }
+            }
+            other => words.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let utterance = words.join(" ");
+    if utterance.trim().is_empty() {
+        println!("usage: handeye run \"<一句话>\" [--execute] [--mock file.sse]");
+        return 2;
+    }
+    let logger = Logger::init(root).ok();
+    let s = load_settings(root);
+    let budget = Budget {
+        max_steps: env::var("HANDEYE_MAX_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(s.max_steps),
+        max_ms: env::var("HANDEYE_MAX_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(s.max_ms),
+    };
+    let dry_run = !execute;
+    let lease = Arc::new(pointer_lease::Lease::new());
+    let (tx_in, rx_in) = channel();
+    let _in_keep = tx_in;
+    let runner = LiveRunner {
+        exec: executor::Executor::new(
+            executor::ExecConfig::default(),
+            Box::new(executor::WinDevice),
+            lease,
+            Box::new(executor::ComInvoker),
+        ),
+        senser: Senser::new(SenseConfig::default()),
+        live: executor::LiveSource::new(SenseConfig::default()),
+        feed: input_hook::ChannelFeed::new(rx_in),
+        prior: None,
+        dry_run,
+        log: Logger::init(root).ok(),
+    };
+    let mut ag = Agent::new(Box::new(runner), budget, Logger::init(root).ok());
+    let (tx, rx) = channel::<AgentEvent>();
+    let handle = std::thread::spawn(move || {
+        ag.run(&rx);
+        ag
+    });
+    let _ = tx.send(AgentEvent::Utterance {
+        id: 1,
+        text: utterance.clone(),
+    });
+
+    // Build the request: text summary + screenshot when available.
+    let mut senser = Senser::new(SenseConfig::default());
+    let snap = senser.collect();
+    let summary = snap.summary();
+    let image = snap
+        .frame
+        .as_ref()
+        .map(|f| png::base64(&png::encode_bgra(f.width, f.height, &f.bgra)));
+    let cfg = WireConfig {
+        base: s.base.clone(),
+        model: s.model.clone(),
+        api_key_env: s.api_key_env.clone(),
+        timeout_secs: 60,
+    };
+    let body = wire::build_request_body(&cfg, &utterance, &summary, image.as_deref());
+
+    let stream_result: Result<(), String> = if let Some(path) = mock {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let chunks: Vec<String> = text
+                    .split_inclusive("\n\n")
+                    .map(|s| s.to_string())
+                    .collect();
+                let mut t = wire::MockTransport::new(chunks);
+                run_stream(&mut t, &body, &tx)
+            }
+            Err(e) => Err(format!("read mock {}: {}", path, e)),
+        }
+    } else {
+        match cfg.api_key() {
+            Some(key) => {
+                let mut t = wire::CurlTransport {
+                    endpoint: cfg.endpoint(),
+                    api_key: key,
+                    timeout_secs: cfg.timeout_secs,
+                };
+                run_stream(&mut t, &body, &tx)
+            }
+            None => Err(format!(
+                "no_api_key env={} (set it or use --mock)",
+                cfg.api_key_env
+            )),
+        }
+    };
+    match &stream_result {
+        Ok(()) => {
+            let _ = tx.send(AgentEvent::ModelDone { id: 1 });
+        }
+        Err(e) => {
+            let _ = tx.send(AgentEvent::ModelError {
+                id: 1,
+                message: e.clone(),
+            });
+        }
+    }
+    let _ = tx.send(AgentEvent::Quit);
+    let ag = match handle.join() {
+        Ok(a) => a,
+        Err(_) => {
+            println!("RUN_FAIL agent thread panicked");
+            return 1;
+        }
+    };
+    let mode = if dry_run { "dry-run" } else { "execute" };
+    println!(
+        "RUN mode={} steps_seen={} executed={} aborted={} invalidated={} errors={}",
+        mode,
+        ag.stats.steps_seen,
+        ag.stats.steps_executed,
+        ag.stats.steps_aborted,
+        ag.stats.steps_invalidated,
+        ag.stats.errors
+    );
+    if let Some(l) = &logger {
+        let _ = l.log(
+            Channel::System,
+            &format!(
+                "run mode={} steps_seen={} executed={} aborted={} invalidated={} errors={}",
+                mode,
+                ag.stats.steps_seen,
+                ag.stats.steps_executed,
+                ag.stats.steps_aborted,
+                ag.stats.steps_invalidated,
+                ag.stats.errors
+            ),
+        );
+    }
+    if stream_result.is_err() {
+        return 1;
+    }
+    0
+}
+
+fn run_stream(
+    t: &mut dyn Transport,
+    body: &str,
+    tx: &std::sync::mpsc::Sender<AgentEvent>,
+) -> Result<(), String> {
+    let mut st = StreamState::new();
+    let send_steps = |steps: Vec<ActionStep>| {
+        for step in steps {
+            let _ = tx.send(AgentEvent::ModelStep { id: 1, step });
+        }
+    };
+    let res = t.stream(body, &mut |chunk| {
+        let steps = st.push_chunk(chunk);
+        send_steps(steps);
+    });
+    send_steps(st.finish());
+    if let Some(err) = &st.error {
+        return Err(format!("model error: {}", err));
+    }
+    res
+}
+
+fn cmd_mic() -> i32 {
+    let n = mic::device_count();
+    match mic::probe(1000) {
+        Ok(level) => {
+            println!("MIC devices={} peak_level={}", n, level);
+            0
+        }
+        Err(e) => {
+            println!("MIC devices={} error={}", n, e);
+            1
+        }
+    }
+}
+
+fn cmd_prompt(root: &Path) -> i32 {
+    println!("{}", load_prompt(root));
+    0
+}
+
+fn cmd_guide() -> i32 {
+    println!("{}", GUIDE_TEXT);
+    0
+}
+
+pub fn default_prompt_text() -> String {
+    format!("{}\n", wire::SYSTEM_PROMPT)
+}
+
+fn cmd_restore(root: &Path) -> i32 {
+    let ts = format!(
+        "{:?}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    let files: Vec<(&str, String)> = vec![
+        ("settings.toml", DEFAULT_SETTINGS_TEXT.to_string()),
+        ("prompts/system.txt", default_prompt_text()),
+    ];
+    let mut ok = true;
+    for (rel, default_text) in files {
+        let path = root.join(rel);
+        let current = fs::read_to_string(&path).ok();
+        match current {
+            Some(cur) if cur == default_text => {
+                println!("RESTORE file={} action=unchanged", rel);
+            }
+            Some(cur) => {
+                let bak = root
+                    .join("backups")
+                    .join(format!("restore_{}", ts))
+                    .join(rel);
+                if let Some(parent) = bak.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        println!("RESTORE file={} action=error detail={}", rel, e);
+                        ok = false;
+                        continue;
+                    }
+                }
+                if let Err(e) = fs::write(&bak, cur.as_bytes()) {
+                    println!("RESTORE file={} action=error detail={}", rel, e);
+                    ok = false;
+                    continue;
+                }
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                match fs::write(&path, default_text.as_bytes()) {
+                    Ok(_) => println!(
+                        "RESTORE file={} action=restored backup=backups/restore_{}/{}",
+                        rel, ts, rel
+                    ),
+                    Err(e) => {
+                        println!("RESTORE file={} action=error detail={}", rel, e);
+                        ok = false;
+                    }
+                }
+            }
+            None => {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                match fs::write(&path, default_text.as_bytes()) {
+                    Ok(_) => println!("RESTORE file={} action=created", rel),
+                    Err(e) => {
+                        println!("RESTORE file={} action=error detail={}", rel, e);
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
 fn root_dir() -> PathBuf {
     env::var("HANDEYE_ROOT")
         .map(PathBuf::from)
@@ -369,6 +939,15 @@ fn main() {
     if args.iter().any(|a| a == "--exec-demo") {
         std::process::exit(exec_demo(&root));
     }
+    match args.get(1).map(|s| s.as_str()).unwrap_or("") {
+        "check" => std::process::exit(cmd_check(&root)),
+        "run" => std::process::exit(cmd_run(&root, &args[2..])),
+        "mic" => std::process::exit(cmd_mic()),
+        "prompt" => std::process::exit(cmd_prompt(&root)),
+        "guide" => std::process::exit(cmd_guide()),
+        "restore" => std::process::exit(cmd_restore(&root)),
+        _ => {}
+    }
     enable_dpi_awareness();
     let logger = Logger::init(&root).expect("init logger");
     logger
@@ -379,4 +958,182 @@ fn main() {
         .expect("operation log");
     logger.log(Channel::Ai, "ai flow idle").expect("ai log");
     println!("HandEye 0.0.1 (build 1)");
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("handeye_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn restore_backs_up_changed_file_then_resets() {
+        let root = tmp("restore");
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(root.join("settings.toml"), "max_steps = 99\n").unwrap();
+        let rc = cmd_restore(&root);
+        assert_eq!(rc, 0);
+        let restored = fs::read_to_string(root.join("settings.toml")).unwrap();
+        assert_eq!(restored, DEFAULT_SETTINGS_TEXT);
+        // a backup of the modified file exists and contains the old content
+        let baks = root.join("backups");
+        let mut found = false;
+        for entry in fs::read_dir(&baks).unwrap().flatten() {
+            let p = entry.path().join("settings.toml");
+            if let Ok(t) = fs::read_to_string(p) {
+                if t == "max_steps = 99\n" {
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "backup of modified settings missing");
+        // second run: nothing to change, no new backup dirs
+        let before: usize = fs::read_dir(&baks).unwrap().count();
+        assert_eq!(cmd_restore(&root), 0);
+        let after: usize = fs::read_dir(&baks).unwrap().count();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn restore_creates_missing_defaults() {
+        let root = tmp("restore_create");
+        assert_eq!(cmd_restore(&root), 0);
+        assert!(root.join("settings.toml").is_file());
+        assert!(root.join("prompts").join("system.txt").is_file());
+    }
+
+    #[test]
+    fn credential_scan_finds_plaintext_but_not_redacted() {
+        assert_eq!(scan_text_for_credentials("Authorization: Bearer [REDACTED]"), 0);
+        assert_eq!(scan_text_for_credentials("token=[REDACTED] ok"), 0);
+        assert!(scan_text_for_credentials("Authorization: Bearer sk-abc123") >= 1);
+        assert!(scan_text_for_credentials("api_key=xyz") >= 1);
+        assert!(scan_text_for_credentials("plain authorization: Bearer abcd") >= 1);
+    }
+
+    #[test]
+    fn settings_parse_and_defaults() {
+        let root = tmp("settings");
+        let s = load_settings(&root);
+        assert_eq!(s.max_steps, 20);
+        fs::write(
+            root.join("settings.toml"),
+            "[budget]\nmax_steps = 7\nmax_ms = 5000\n[model]\nbase = \"http://x\"\nmodel = \"m\"\napi_key_env = \"K\"\n",
+        )
+        .unwrap();
+        let s = load_settings(&root);
+        assert_eq!(s.max_steps, 7);
+        assert_eq!(s.max_ms, 5000);
+        assert_eq!(s.base, "http://x");
+        assert_eq!(s.model, "m");
+        assert_eq!(s.api_key_env, "K");
+    }
+
+    #[test]
+    fn check_command_runs_offline_and_has_zero_secret_hits() {
+        let root = tmp("check");
+        let rc = cmd_check(&root);
+        assert_eq!(rc, 0);
+        let log = fs::read_to_string(root.join("logs").join("system.log")).unwrap();
+        assert_eq!(scan_text_for_credentials(&log), 0);
+    }
+
+    #[test]
+    fn dry_run_makes_zero_device_changes_execute_makes_one() {
+        use gate::{ActionKind, GateDecision, GateOutcome, TargetQuery};
+        let step = ActionStep::new(ActionKind::Click, TargetQuery::by_name("OK"), None);
+
+        // dry-run: LiveRunner never calls the executor, so the fake device records nothing.
+        let (dev, dlog) = executor::FakeDevice::new((600, 400));
+        let (inv, _ilog) = executor::FakeInvoker::new();
+        let lease = Arc::new(pointer_lease::Lease::new());
+        let (_tx_in, rx_in) = channel();
+        let mut dry = LiveRunner {
+            exec: executor::Executor::new(
+                executor::ExecConfig::default(),
+                Box::new(dev),
+                lease.clone(),
+                Box::new(inv),
+            ),
+            senser: Senser::new(SenseConfig::default()),
+            live: executor::LiveSource::new(SenseConfig::default()),
+            feed: input_hook::ChannelFeed::new(rx_in),
+            prior: None,
+            dry_run: true,
+            log: None,
+        };
+        assert_eq!(dry.execute(&step), StepOutcome::Done);
+        {
+            let dl = dlog.lock().unwrap();
+            assert!(dl.clicks.is_empty(), "dry-run clicked the device");
+            assert_eq!(dl.key_downs.len(), 0, "dry-run pressed keys");
+            assert_eq!(dl.cursor, (600, 400), "dry-run moved the cursor");
+        }
+
+        // execute path: same fake device, executor really clicks once.
+        struct ExecRunner {
+            exec: executor::Executor,
+            source: executor::ScriptedSource,
+            feed: input_hook::ChannelFeed,
+        }
+        impl StepRunner for ExecRunner {
+            fn execute(&mut self, s: &ActionStep) -> StepOutcome {
+                let snap = demo_snapshot(1);
+                let req = gate::ActionRequest::new(s.kind, s.target.clone());
+                let decision = GateDecision {
+                    outcome: GateOutcome::SkipModel { target_index: 1 },
+                    failed: Vec::new(),
+                    target_index: Some(1),
+                    matched: 1,
+                    high_risk: false,
+                };
+                let out = self.exec.execute(
+                    &decision,
+                    &req,
+                    &snap,
+                    None,
+                    s.text.as_deref(),
+                    &mut self.source,
+                    &mut self.feed,
+                );
+                match out {
+                    executor::ExecOutcome::Done { .. } => StepOutcome::Done,
+                    _ => StepOutcome::Skipped,
+                }
+            }
+        }
+        let (dev2, dlog2) = executor::FakeDevice::new((600, 400));
+        let (inv2, _ilog2) = executor::FakeInvoker::new();
+        let (_tx2, rx2) = channel();
+        let runner = ExecRunner {
+            exec: executor::Executor::new(
+                executor::ExecConfig::default(),
+                Box::new(dev2),
+                Arc::new(pointer_lease::Lease::new()),
+                Box::new(inv2),
+            ),
+            source: executor::ScriptedSource::new(vec![demo_snapshot(2)]),
+            feed: input_hook::ChannelFeed::new(rx2),
+        };
+        let mut ag = Agent::new(
+            Box::new(runner),
+            Budget {
+                max_steps: 5,
+                max_ms: 5000,
+            },
+            None,
+        );
+        ag.handle(AgentEvent::Utterance {
+            id: 1,
+            text: "点确定".to_string(),
+        });
+        ag.handle(AgentEvent::ModelStep { id: 1, step });
+        assert_eq!(ag.stats.steps_executed, 1);
+        assert_eq!(dlog2.lock().unwrap().clicks.len(), 1, "execute did not click");
+    }
 }

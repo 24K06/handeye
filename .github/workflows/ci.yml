@@ -1,0 +1,19 @@
+name: windows-ci
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: cargo test (serial)
+        run: cargo test -- --test-threads=1
+      - name: cargo build release
+        run: cargo build --release
