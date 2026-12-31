@@ -32,3 +32,5 @@ jobs:
           if ($f.Length -gt 10MB) { throw "package exceeds 10 MB" }
       - name: lightweight measurement selftest
         run: python scripts/lightweight.py --selftest
+      - name: publish script selftest (dry, no network writes)
+        run: python scripts/publish.py --selftest
