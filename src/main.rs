@@ -13,6 +13,7 @@ mod executor;
 mod fault;
 mod forethought;
 mod frame;
+mod gesture;
 mod frame_history;
 mod gate;
 mod hearing;

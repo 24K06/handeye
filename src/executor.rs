@@ -14,10 +14,15 @@
 //!     pointer back; residual keys = 0;
 //!   * typing is character by character and interruptible, reporting how many characters
 //!     were already typed.
+//!   * T-033: the pre-click picture check covers the 60x40 px area around the target; a changed
+//!     foreground window / display / obstructed target aborts with a plain reason (English code
+//!     plus a Chinese sentence); drag / scroll / double-click / long-press follow fixed timings;
+//!     a target window running as administrator is refused before anything is touched (UIPI).
 
 #![allow(dead_code)] // parts are consumed by T-009 / T-011
 
 use crate::capture::Frame;
+use crate::gesture::{self, Btn, Ev, Timing};
 use crate::gate::{
     self, ActionKind, ActionRequest, ConfirmOutcome, GateDecision, Permission, TargetQuery,
 };
@@ -30,10 +35,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::BSTR;
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants,
@@ -43,7 +55,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, VIRTUAL_KEY,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, VIRTUAL_KEY,
 };
 
 pub const DEFAULT_MOVE_STEP_MS: u64 = 5;
@@ -56,6 +68,10 @@ pub const DEFAULT_PIXEL_DELTA: u8 = 32;
 /// Share of sampled pixels that may differ before the local picture counts as changed.
 pub const DEFAULT_MISMATCH_RATIO: f32 = 0.02;
 pub const DEFAULT_REGION_INSET: i32 = 2;
+/// Half size of the area around the click target that must still look like the picture the
+/// model saw (SayHand REGION = 60 x 40).
+pub const DEFAULT_REGION_HALF_X: i32 = 60;
+pub const DEFAULT_REGION_HALF_Y: i32 = 40;
 /// At most this many sample points per axis inside the target rect.
 pub const SAMPLE_GRID: u32 = 32;
 /// Poll slice for interruptible waits; keeps pause latency far below 50 ms.
@@ -71,6 +87,11 @@ pub struct ExecConfig {
     pub pixel_delta: u8,
     pub mismatch_ratio: f32,
     pub region_inset: i32,
+    /// 点击前核对范围：目标中心左右 `region_half_x`、上下 `region_half_y` 像素（含目标本身）。
+    pub region_half_x: i32,
+    pub region_half_y: i32,
+    /// 拖动 / 滚动 / 双击 / 右键 / 长按的时长与速度。
+    pub gesture: Timing,
 }
 
 impl Default for ExecConfig {
@@ -84,6 +105,9 @@ impl Default for ExecConfig {
             pixel_delta: DEFAULT_PIXEL_DELTA,
             mismatch_ratio: DEFAULT_MISMATCH_RATIO,
             region_inset: DEFAULT_REGION_INSET,
+            region_half_x: DEFAULT_REGION_HALF_X,
+            region_half_y: DEFAULT_REGION_HALF_Y,
+            gesture: Timing::default(),
         }
     }
 }
@@ -96,6 +120,8 @@ pub enum Route {
     CoordinateClick,
     KeyType,
     KeyCombo,
+    /// Drag / scroll / double-click / right-click / long-press (T-033).
+    Gesture,
     None,
 }
 
@@ -108,6 +134,7 @@ impl Route {
             Route::CoordinateClick => "coordinate_click",
             Route::KeyType => "key_type",
             Route::KeyCombo => "key_combo",
+            Route::Gesture => "gesture",
             Route::None => "none",
         }
     }
@@ -163,6 +190,10 @@ pub enum AbortReason {
     TargetDisabled,
     RectInvalid,
     ForegroundChanged,
+    /// The screen moved to another display after the screenshot (T-033).
+    DisplayChanged,
+    /// The target window runs as administrator and this program does not (UIPI, T-033).
+    OutOfReach,
     StaleSnapshot,
     LocalPixelsChanged,
     Obstructed,
@@ -182,6 +213,8 @@ impl AbortReason {
             AbortReason::TargetDisabled => "target_disabled",
             AbortReason::RectInvalid => "rect_invalid",
             AbortReason::ForegroundChanged => "foreground_changed",
+            AbortReason::DisplayChanged => "display_changed",
+            AbortReason::OutOfReach => "out_of_reach",
             AbortReason::StaleSnapshot => "stale_snapshot",
             AbortReason::LocalPixelsChanged => "local_pixels_changed",
             AbortReason::Obstructed => "obstructed",
@@ -189,6 +222,52 @@ impl AbortReason {
             AbortReason::RouteUnsupported => "route_unsupported",
             AbortReason::PointerMoveFailed => "pointer_move_failed",
             AbortReason::ActionFailed(_) => "action_failed",
+        }
+    }
+
+    /// 给用户看的中文人话：为什么没点、接下来该干什么。
+    pub fn tell(&self) -> &'static str {
+        match self {
+            AbortReason::TargetGone => "没找到要操作的目标，需要重新看一眼",
+            AbortReason::TargetAmbiguous => "找到好几个同名目标，没法确定是哪一个",
+            AbortReason::TargetMoved => "目标位置变了，没有点击，需要新截图",
+            AbortReason::TargetHidden => "目标被隐藏了，没有操作",
+            AbortReason::TargetDisabled => "目标是灰的（不可用），没有操作",
+            AbortReason::RectInvalid => "目标范围不对，没有操作",
+            AbortReason::ForegroundChanged => "前台窗口已经切走，没有点击，需要新截图",
+            AbortReason::DisplayChanged => "画面已经换到另一块屏幕，没有点击，需要新截图",
+            AbortReason::OutOfReach => "目标窗口以管理员身份运行，本程序没有权限操作",
+            AbortReason::StaleSnapshot => "这张截图已经过期，需要新截图",
+            AbortReason::LocalPixelsChanged => "目标区域和刚才看到的不一样了，没有点击，需要新截图",
+            AbortReason::Obstructed => "目标被别的窗口挡住了，没有点击",
+            AbortReason::MissingFrame => "没有可用的截图，没法核对，先不点",
+            AbortReason::RouteUnsupported => "这个动作现在做不了",
+            AbortReason::PointerMoveFailed => "鼠标移不过去，没有点击",
+            AbortReason::ActionFailed(_) => "操作没有成功",
+        }
+    }
+
+    /// The same reason in plain English (paired with `tell`).
+    pub fn tell_en(&self) -> &'static str {
+        match self {
+            AbortReason::TargetGone => "the target is no longer there; look at a fresh screenshot",
+            AbortReason::TargetAmbiguous => "more than one control matches; cannot tell which one",
+            AbortReason::TargetMoved => "the target moved; nothing was clicked, take a fresh screenshot",
+            AbortReason::TargetHidden => "the target is hidden; nothing was done",
+            AbortReason::TargetDisabled => "the target is disabled; nothing was done",
+            AbortReason::RectInvalid => "the target area is not usable; nothing was done",
+            AbortReason::ForegroundChanged => "another window came to the front after your screenshot",
+            AbortReason::DisplayChanged => "the view moved to another screen after your screenshot",
+            AbortReason::OutOfReach => {
+                "the window there runs as administrator and this program does not, so Windows lets no click and no key through"
+            }
+            AbortReason::StaleSnapshot => "the screenshot is stale; take a fresh one",
+            AbortReason::LocalPixelsChanged => "the target area changed after your screenshot",
+            AbortReason::Obstructed => "the target is covered by another window; nothing was clicked",
+            AbortReason::MissingFrame => "no usable screenshot to check against; nothing was done",
+            AbortReason::RouteUnsupported => "this action is not supported here",
+            AbortReason::PointerMoveFailed => "the pointer could not be moved there; nothing was clicked",
+            AbortReason::ActionFailed(_) => "the action did not succeed",
         }
     }
 }
@@ -278,6 +357,18 @@ pub trait InputDevice: Send {
     fn key_down(&mut self, vk: u16) -> bool;
     fn key_up(&mut self, vk: u16) -> bool;
     fn type_char(&mut self, ch: char) -> bool;
+    /// Press a mouse button down (drag / long-press start). Default: unsupported.
+    fn press(&mut self, _button: MouseButton) -> bool {
+        false
+    }
+    /// Release a mouse button (drag / long-press end). Default: unsupported.
+    fn release(&mut self, _button: MouseButton) -> bool {
+        false
+    }
+    /// One or more wheel notches: negative = down (away from the user), positive = up.
+    fn wheel(&mut self, _delta: i32) -> bool {
+        false
+    }
 }
 
 /// Real device: every event carries `INJECT_MAGIC` so our own hooks ignore it.
@@ -344,6 +435,35 @@ impl WinDevice {
     }
 }
 
+impl WinDevice {
+    fn button_flag(button: MouseButton, down: bool) -> windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS {
+        match (button, down) {
+            (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+            (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+            (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+        }
+    }
+
+    fn wheel_input(delta: i32) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: INJECT_MAGIC,
+                },
+            },
+        }
+    }
+}
+
 impl InputDevice for WinDevice {
     fn cursor(&self) -> Point {
         crate::input_hook::cursor_point()
@@ -354,12 +474,20 @@ impl InputDevice for WinDevice {
     }
 
     fn click(&mut self, button: MouseButton) -> bool {
-        let (down, up) = match button {
-            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        };
+        let (down, up) = (Self::button_flag(button, true), Self::button_flag(button, false));
         Self::send(&[Self::mouse_button_input(down), Self::mouse_button_input(up)])
+    }
+
+    fn press(&mut self, button: MouseButton) -> bool {
+        Self::send(&[Self::mouse_button_input(Self::button_flag(button, true))])
+    }
+
+    fn release(&mut self, button: MouseButton) -> bool {
+        Self::send(&[Self::mouse_button_input(Self::button_flag(button, false))])
+    }
+
+    fn wheel(&mut self, delta: i32) -> bool {
+        Self::send(&[Self::wheel_input(delta)])
     }
 
     fn key_down(&mut self, vk: u16) -> bool {
@@ -390,6 +518,11 @@ pub struct DeviceLog {
     pub key_ups: Vec<u16>,
     pub typed: Vec<char>,
     pub set_cursors: Vec<Point>,
+    /// T-033 gestures: explicit button down / up, wheel notches and their times (test checks).
+    pub presses: Vec<(Point, MouseButton)>,
+    pub releases: Vec<(Point, MouseButton)>,
+    pub wheels: Vec<i32>,
+    pub stamps: Vec<(Instant, &'static str)>,
 }
 
 impl Default for DeviceLog {
@@ -401,6 +534,10 @@ impl Default for DeviceLog {
             key_ups: Vec::new(),
             typed: Vec::new(),
             set_cursors: Vec::new(),
+            presses: Vec::new(),
+            releases: Vec::new(),
+            wheels: Vec::new(),
+            stamps: Vec::new(),
         }
     }
 }
@@ -469,6 +606,29 @@ impl InputDevice for FakeDevice {
             return false;
         }
         l.typed.push(ch);
+        true
+    }
+
+    fn press(&mut self, button: MouseButton) -> bool {
+        let mut l = self.log.lock().unwrap();
+        let at = l.cursor;
+        l.presses.push((at, button));
+        l.stamps.push((Instant::now(), "down"));
+        true
+    }
+
+    fn release(&mut self, button: MouseButton) -> bool {
+        let mut l = self.log.lock().unwrap();
+        let at = l.cursor;
+        l.releases.push((at, button));
+        l.stamps.push((Instant::now(), "up"));
+        true
+    }
+
+    fn wheel(&mut self, delta: i32) -> bool {
+        let mut l = self.log.lock().unwrap();
+        l.wheels.push(delta);
+        l.stamps.push((Instant::now(), "wheel"));
         true
     }
 }
@@ -655,12 +815,20 @@ pub trait PreCheckSource: Send {
     fn occluders(&mut self) -> Vec<[i32; 4]> {
         Vec::new()
     }
+    /// True when the target window runs as administrator and this program does not (UIPI):
+    /// Windows would drop our clicks and keys, so the executor refuses before touching anything.
+    fn admin_blocked(&mut self, _hwnd: isize) -> bool {
+        false
+    }
 }
 
 /// Scripted source for offline tests: returns queued snapshots in order, then repeats the last.
 pub struct ScriptedSource {
     pub snapshots: VecDeque<Snapshot>,
     pub occluders: Vec<[i32; 4]>,
+    /// Windows (hwnd) scripted as running with higher privileges (UIPI tests).
+    pub admin: Vec<isize>,
+    pub admin_calls: usize,
     pub fresh_calls: usize,
     pub occluder_calls: usize,
     last: Option<Snapshot>,
@@ -671,6 +839,8 @@ impl ScriptedSource {
         Self {
             snapshots: snapshots.into(),
             occluders: Vec::new(),
+            admin: Vec::new(),
+            admin_calls: 0,
             fresh_calls: 0,
             occluder_calls: 0,
             last: None,
@@ -679,6 +849,11 @@ impl ScriptedSource {
 
     pub fn with_occluders(mut self, occ: Vec<[i32; 4]>) -> Self {
         self.occluders = occ;
+        self
+    }
+
+    pub fn with_admin(mut self, hwnds: Vec<isize>) -> Self {
+        self.admin = hwnds;
         self
     }
 }
@@ -698,6 +873,11 @@ impl PreCheckSource for ScriptedSource {
     fn occluders(&mut self) -> Vec<[i32; 4]> {
         self.occluder_calls += 1;
         self.occluders.clone()
+    }
+
+    fn admin_blocked(&mut self, hwnd: isize) -> bool {
+        self.admin_calls += 1;
+        self.admin.contains(&hwnd)
     }
 }
 
@@ -724,9 +904,82 @@ impl PreCheckSource for LiveSource {
             .map(|w| gate::obstructing_rects(w.hwnd))
             .unwrap_or_default()
     }
+
+    fn admin_blocked(&mut self, hwnd: isize) -> bool {
+        out_of_reach(hwnd)
+    }
+}
+
+// ---- UIPI: 目标窗口权限更高（管理员）时拒绝 ----
+
+fn token_elevated(process: HANDLE) -> windows::core::Result<bool> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+        let mut e = TOKEN_ELEVATION::default();
+        let mut n = 0u32;
+        let r = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut e as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut n,
+        );
+        let _ = CloseHandle(token);
+        r.map(|_| e.TokenIsElevated != 0)
+    }
+}
+
+/// 本程序是否以管理员身份运行。
+pub fn we_are_elevated() -> bool {
+    token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false)
+}
+
+/// 查不到就当权限更高（宁可不点）。
+fn process_elevated(pid: u32) -> bool {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true;
+        };
+        let r = token_elevated(p).unwrap_or(true);
+        let _ = CloseHandle(p);
+        r
+    }
+}
+
+/// 该窗口的进程是否以管理员身份运行。
+pub fn window_elevated(hwnd: isize) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut core::ffi::c_void), Some(&mut pid));
+    }
+    pid != 0 && process_elevated(pid)
+}
+
+/// 目标窗口权限更高（以管理员运行，而本程序不是）：Windows 会把我们发的点击与按键丢掉。
+pub fn out_of_reach(hwnd: isize) -> bool {
+    !we_are_elevated() && window_elevated(hwnd)
 }
 
 // ---- picture checks ----
+
+/// 截图的屏幕位置与大小（换屏检测用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameGeom {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+fn frame_geom(f: &Frame) -> FrameGeom {
+    FrameGeom {
+        x: f.origin_x,
+        y: f.origin_y,
+        w: f.width,
+        h: f.height,
+    }
+}
 
 /// Samples the target rect inside a frame on a bounded grid. Coordinates are screen pixels.
 pub fn sample_region(frame: &Frame, screen_rect: [i32; 4], inset: i32, grid: u32) -> Option<Vec<[u8; 4]>> {
@@ -1039,6 +1292,25 @@ impl Executor {
 
     // ---- pre-click / pre-action checks ----
 
+    /// 点击前核对范围：目标中心左右 `region_half_x`、上下 `region_half_y` 像素，并含目标本身。
+    fn check_region(&self, rect: [i32; 4]) -> [i32; 4] {
+        let cx = (rect[0] + rect[2]) / 2;
+        let cy = (rect[1] + rect[3]) / 2;
+        let hx = self.cfg.region_half_x.max(0);
+        let hy = self.cfg.region_half_y.max(0);
+        [
+            rect[0].min(cx - hx),
+            rect[1].min(cy - hy),
+            rect[2].max(cx + hx),
+            rect[3].max(cy + hy),
+        ]
+    }
+
+    /// 截图的屏幕位置与大小；换屏后这四个数会变。
+    fn base_geom(snap: &Snapshot) -> Option<FrameGeom> {
+        snap.frame.as_ref().map(frame_geom)
+    }
+
     fn verify_state(
         &self,
         fresh: &Snapshot,
@@ -1046,6 +1318,7 @@ impl Executor {
         request: &ActionRequest,
         rect: [i32; 4],
         expected_hwnd: isize,
+        base_geom: Option<FrameGeom>,
     ) -> Result<(), AbortReason> {
         if fresh.stale {
             return Err(AbortReason::StaleSnapshot);
@@ -1057,6 +1330,12 @@ impl Executor {
             .ok_or(AbortReason::ForegroundChanged)?;
         if fg != expected_hwnd {
             return Err(AbortReason::ForegroundChanged);
+        }
+        // 换屏：画面换了另一块屏（位置或大小变了），不点。
+        if let (Some(b), Some(f)) = (base_geom, fresh.frame.as_ref()) {
+            if frame_geom(f) != b {
+                return Err(AbortReason::DisplayChanged);
+            }
         }
         let node = locate(fresh, request)?;
         if node.rect != rect {
@@ -1081,11 +1360,14 @@ impl Executor {
         request: &ActionRequest,
         rect: [i32; 4],
         expected_hwnd: isize,
+        base_geom: Option<FrameGeom>,
         baseline: &[[u8; 4]],
     ) -> Result<(), AbortReason> {
-        self.verify_state(fresh, occluders, request, rect, expected_hwnd)?;
+        self.verify_state(fresh, occluders, request, rect, expected_hwnd, base_geom)?;
         let frame = fresh.frame.as_ref().ok_or(AbortReason::MissingFrame)?;
-        let now_region = sample_region(frame, rect, self.cfg.region_inset, SAMPLE_GRID)
+        let region = self.check_region(rect);
+        let now_region = sample_region(frame, region, self.cfg.region_inset, SAMPLE_GRID)
+            .or_else(|| sample_region(frame, rect, self.cfg.region_inset, SAMPLE_GRID))
             .ok_or(AbortReason::MissingFrame)?;
         match sample_diff_ratio(baseline, &now_region, self.cfg.pixel_delta) {
             Some(r) if r <= self.cfg.mismatch_ratio => Ok(()),
@@ -1123,6 +1405,13 @@ impl Executor {
                 }
             }
         };
+        // UIPI：目标窗口以管理员运行而本程序不是 → 直接拒绝，不移动指针、不点击、不按键。
+        if source.admin_blocked(expected_hwnd) {
+            return ExecOutcome::Aborted {
+                reason: AbortReason::OutOfReach,
+                fresh: None,
+            };
+        }
         let node = match locate(snap, request) {
             Ok(n) => n.clone(),
             Err(e) => {
@@ -1152,7 +1441,7 @@ impl Executor {
             };
         }
         if route.is_uia() {
-            self.run_uia(route, request, &node, expected_hwnd, text, source, feed)
+            self.run_uia(route, request, &node, expected_hwnd, snap, text, source, feed)
         } else if route == Route::CoordinateClick {
             self.run_click(request, &node, expected_hwnd, snap, source, feed)
         } else if route == Route::KeyType {
@@ -1177,6 +1466,7 @@ impl Executor {
         request: &ActionRequest,
         node: &UiNode,
         expected_hwnd: isize,
+        snap: &Snapshot,
         text: Option<&str>,
         source: &mut dyn PreCheckSource,
         feed: &mut dyn InputFeed,
@@ -1192,7 +1482,8 @@ impl Executor {
         }
         let fresh = source.fresh();
         let occ = source.occluders();
-        if let Err(reason) = self.verify_state(&fresh, &occ, request, node.rect, expected_hwnd) {
+        let base_geom = Self::base_geom(snap);
+        if let Err(reason) = self.verify_state(&fresh, &occ, request, node.rect, expected_hwnd, base_geom) {
             return ExecOutcome::Aborted {
                 reason,
                 fresh: Some(fresh),
@@ -1239,11 +1530,12 @@ impl Executor {
                 fresh: None,
             };
         }
-        let baseline = match snap
-            .frame
-            .as_ref()
-            .and_then(|f| sample_region(f, rect, self.cfg.region_inset, SAMPLE_GRID))
-        {
+        let region = self.check_region(rect);
+        let base_geom = Self::base_geom(snap);
+        let baseline = match snap.frame.as_ref().and_then(|f| {
+            sample_region(f, region, self.cfg.region_inset, SAMPLE_GRID)
+                .or_else(|| sample_region(f, rect, self.cfg.region_inset, SAMPLE_GRID))
+        }) {
             Some(b) => b,
             None => {
                 return ExecOutcome::Aborted {
@@ -1272,7 +1564,9 @@ impl Executor {
         }
         let fresh = source.fresh();
         let occ = source.occluders();
-        if let Err(reason) = self.verify_click(&fresh, &occ, request, rect, expected_hwnd, &baseline) {
+        if let Err(reason) =
+            self.verify_click(&fresh, &occ, request, rect, expected_hwnd, base_geom, &baseline)
+        {
             return ExecOutcome::Aborted {
                 reason,
                 fresh: Some(fresh),
@@ -1395,6 +1689,143 @@ impl Executor {
             }
         }
     }
+
+    // ---- gestures (T-033): drag / scroll / double-click / right-click / long-press ----
+
+    fn to_mouse(b: Btn) -> MouseButton {
+        match b {
+            Btn::Left => MouseButton::Left,
+            Btn::Right => MouseButton::Right,
+            Btn::Middle => MouseButton::Middle,
+        }
+    }
+
+    /// Sleep until `deadline`, polling the feed in 2 ms slices so a stop / takeover is seen fast.
+    fn nap_until(&mut self, deadline: Instant, feed: &mut dyn InputFeed) -> Option<Interrupt> {
+        loop {
+            if let Some(i) = self.absorb(feed) {
+                return Some(i);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let left = deadline - now;
+            std::thread::sleep(left.min(Duration::from_millis(NAP_SLICE_MS)));
+        }
+    }
+
+    /// On interruption: let go of a button that is still down and give the pointer back.
+    fn gesture_release(&mut self, held: &mut Option<MouseButton>) {
+        if let Some(b) = held.take() {
+            let _ = self.device.release(b);
+        }
+        self.release_pointer();
+    }
+
+    /// Carry out a pointer gesture following the fixed timings in `gesture.rs`.
+    /// Every wait checks the input feed, so a user touch pauses it and a stop releases
+    /// whatever is held (button + borrowed pointer) well within 100 ms.
+    pub fn gesture(&mut self, g: &Gesture, feed: &mut dyn InputFeed) -> ExecOutcome {
+        if let Some(int) = self.absorb(feed) {
+            return self.interrupt_outcome(int, 0, 0);
+        }
+        let plan = match g {
+            Gesture::DoubleClick { at } => gesture::double_click(0, *at, &self.cfg.gesture),
+            Gesture::RightClick { at } => gesture::right_click(0, *at, &self.cfg.gesture),
+            Gesture::Drag { from, to, slow } => {
+                gesture::drag(0, *from, *to, *slow, &self.cfg.gesture)
+            }
+            Gesture::Scroll { at, down, notches } => {
+                gesture::scroll(0, *at, *down, *notches, &self.cfg.gesture)
+            }
+            Gesture::LongPress { at } => gesture::long_press(0, *at, None, &self.cfg.gesture),
+        };
+        let dev_cursor = self.device.cursor();
+        self.lease
+            .begin(|| dev_cursor, Duration::from_millis(self.cfg.lease_max_ms), Instant::now());
+        let t0 = Instant::now();
+        let mut held: Option<MouseButton> = None;
+        let mut steps = 0u32;
+        for s in &plan.steps {
+            let due = t0 + Duration::from_millis(s.at_ms);
+            if let Some(int) = self.nap_until(due, feed) {
+                self.gesture_release(&mut held);
+                return self.interrupt_outcome(int, steps, 0);
+            }
+            match s.ev {
+                Ev::Move(x, y) => {
+                    self.move_virtual_to((x, y));
+                    if !self.device.set_cursor((x, y)) {
+                        self.gesture_release(&mut held);
+                        return ExecOutcome::Aborted {
+                            reason: AbortReason::PointerMoveFailed,
+                            fresh: None,
+                        };
+                    }
+                }
+                Ev::Down(b) => {
+                    let b = Self::to_mouse(b);
+                    if !self.device.press(b) {
+                        self.gesture_release(&mut held);
+                        return ExecOutcome::Aborted {
+                            reason: AbortReason::ActionFailed("press_failed".to_string()),
+                            fresh: None,
+                        };
+                    }
+                    held = Some(b);
+                }
+                Ev::Up(b) => {
+                    let b = Self::to_mouse(b);
+                    if !self.device.release(b) {
+                        self.gesture_release(&mut held);
+                        return ExecOutcome::Aborted {
+                            reason: AbortReason::ActionFailed("release_failed".to_string()),
+                            fresh: None,
+                        };
+                    }
+                    if held == Some(b) {
+                        held = None;
+                    }
+                }
+                Ev::Wheel(d) => {
+                    if !self.device.wheel(d) {
+                        self.gesture_release(&mut held);
+                        return ExecOutcome::Aborted {
+                            reason: AbortReason::ActionFailed("wheel_failed".to_string()),
+                            fresh: None,
+                        };
+                    }
+                }
+            }
+            steps += 1;
+        }
+        // Stay a little after the last event (e.g. context menu needs the pointer to stay).
+        let last_at = plan.steps.last().map_or(0, |s| s.at_ms);
+        if plan.total_ms > last_at {
+            let due = t0 + Duration::from_millis(plan.total_ms);
+            if let Some(int) = self.nap_until(due, feed) {
+                self.gesture_release(&mut held);
+                return self.interrupt_outcome(int, steps, 0);
+            }
+        }
+        self.gesture_release(&mut held);
+        ExecOutcome::Done {
+            route: Route::Gesture,
+            steps,
+            typed: 0,
+        }
+    }
+}
+
+/// A pointer gesture handled by `Executor::gesture` (timings live in `gesture.rs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    DoubleClick { at: Point },
+    RightClick { at: Point },
+    Drag { from: Point, to: Point, slow: bool },
+    Scroll { at: Point, down: bool, notches: u32 },
+    LongPress { at: Point },
 }
 
 #[cfg(test)]
@@ -2382,5 +2813,401 @@ mod tests {
         let mut prior_no_win = base_snapshot(8);
         prior_no_win.window = None;
         assert_eq!(should_resume(&prior_no_win, &fresh, 600, &cfg), ResumeDecision::WaitForUser);
+    }
+
+    // ---------- T-033 执行器对照补齐 ----------
+
+    fn gesture_cfg() -> ExecConfig {
+        ExecConfig {
+            move_step_ms: 0,
+            click_hold_ms: 0,
+            char_delay_ms: 0,
+            gesture: Timing {
+                hold_ms: 40,
+                stay_ms: 15,
+                stay_menu_ms: 40,
+                notch_ms: 25,
+                double_gap_ms: 40,
+                take_ms: 20,
+                drop_ms: 20,
+                drag_fast_px_s: 2200.0,
+                drag_slow_px_s: 900.0,
+                drag_min_ms: 160,
+                drag_max_ms: 3_000,
+                wheel_notch: 120,
+                long_press_ms: 180,
+            },
+            ..ExecConfig::default()
+        }
+    }
+
+    fn near_pt(a: Point, b: Point) -> i32 {
+        (a.0 - b.0).abs().max((a.1 - b.1).abs())
+    }
+
+    fn ms_of(d: Duration) -> i64 {
+        d.as_millis() as i64
+    }
+
+    fn within_tol(got: Duration, want: u64, tol: u64) -> bool {
+        (ms_of(got) - want as i64).abs() <= tol as i64
+    }
+
+    fn stamps_of(log: &DeviceLog, kind: &str) -> Vec<Instant> {
+        log.stamps
+            .iter()
+            .filter(|(_, k)| *k == kind)
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    #[test]
+    fn preclick_region_changed_ten_cases_abort_and_ask_for_fresh_snapshot_10_of_10() {
+        let base = base_snapshot(1);
+        let req = click_request();
+        let decision = skip_click_decision();
+        let cfg = fast_cfg();
+        // 目标本身是 [100,100,200,140]；核对范围是目标中心左右 60、上下 40 → [90,80,210,160]。
+        let margins: [[i32; 4]; 5] = [
+            [95, 82, 205, 98],   // 上方
+            [95, 142, 205, 158], // 下方
+            [92, 85, 98, 155],   // 左侧
+            [202, 85, 208, 155], // 右侧
+            [92, 82, 118, 98],   // 左上角
+        ];
+        let mut ok = 0;
+        for i in 0..10usize {
+            let m = margins[i % margins.len()];
+            assert!(
+                !rects_overlap(m, OK_RECT),
+                "case {}: the changed patch must lie outside the target rect itself",
+                i
+            );
+            let mut fresh = base_snapshot(1000 + i as u64);
+            let color = [230u8.wrapping_add(i as u8 * 2), 10, 30, 255];
+            paint_rect(fresh.frame.as_mut().unwrap(), m, color);
+            let mut source = ScriptedSource::new(vec![fresh]);
+            let Rig {
+                mut exec,
+                log,
+                ilog,
+                lease,
+                _tx,
+            } = rig(cfg.clone(), HOME);
+            let (_tx2, mut feed) = empty_feed();
+            let out = exec.execute(&decision, &req, &base, None, None, &mut source, &mut feed);
+            match out {
+                ExecOutcome::Aborted {
+                    reason,
+                    fresh: Some(f),
+                } => {
+                    assert_eq!(reason, AbortReason::LocalPixelsChanged, "case {}", i);
+                    assert_eq!(f.stamp.tick, 1000 + i as u64, "case {}: must hand back the fresh snapshot", i);
+                    assert!(reason.tell().contains("目标区域"), "case {} plain words", i);
+                    ok += 1;
+                }
+                other => panic!("case {} expected abort, got {:?}", i, other),
+            }
+            assert_eq!(source.fresh_calls, 1, "case {} must ask again with a fresh picture", i);
+            assert!(log.lock().unwrap().clicks.is_empty(), "case {} mis-clicked", i);
+            assert!(ilog.lock().unwrap().invoked.is_empty());
+            assert!(lease.home().is_none());
+        }
+        assert_eq!(ok, 10, "target region change 10/10");
+    }
+
+    #[test]
+    fn foreground_display_or_occlusion_refused_with_plain_reason_9_of_9() {
+        let base = base_snapshot(1);
+        let req = click_request();
+        let decision = skip_click_decision();
+        let mut ok = 0;
+        let mut count = 0usize;
+
+        // 1) 换前台窗口 3 例
+        for i in 0..3isize {
+            let mut fresh = base_snapshot(100 + count as u64);
+            fresh.window = Some(mk_window(0x3000 + i));
+            let mut source = ScriptedSource::new(vec![fresh]);
+            let Rig { mut exec, log, ilog, lease, _tx } = rig(fast_cfg(), HOME);
+            let (_tx2, mut feed) = empty_feed();
+            let out = exec.execute(&decision, &req, &base, None, None, &mut source, &mut feed);
+            match out {
+                ExecOutcome::Aborted { reason, fresh: Some(_) } if reason == AbortReason::ForegroundChanged => {
+                    assert!(reason.tell().contains("前台窗口"), "fg {} plain words", i);
+                    assert!(reason.tell_en().contains("another window"), "fg {} english", i);
+                    ok += 1;
+                }
+                other => panic!("fg case {} got {:?}", i, other),
+            }
+            assert!(log.lock().unwrap().clicks.is_empty());
+            assert!(ilog.lock().unwrap().invoked.is_empty());
+            assert!(lease.home().is_none());
+            count += 1;
+        }
+
+        // 2) 换屏 3 例（画面换了另一块屏：原点变了）
+        for (i, (ox, oy)) in [(1920, 0), (0, -1080), (-1280, 0)].iter().enumerate() {
+            let mut fresh = base_snapshot(100 + count as u64);
+            {
+                let f = fresh.frame.as_mut().unwrap();
+                f.origin_x = *ox;
+                f.origin_y = *oy;
+            }
+            let mut source = ScriptedSource::new(vec![fresh]);
+            let Rig { mut exec, log, ilog, lease, _tx } = rig(fast_cfg(), HOME);
+            let (_tx2, mut feed) = empty_feed();
+            let out = exec.execute(&decision, &req, &base, None, None, &mut source, &mut feed);
+            match out {
+                ExecOutcome::Aborted { reason, fresh: Some(_) } if reason == AbortReason::DisplayChanged => {
+                    assert!(reason.tell().contains("屏幕"), "display {} plain words", i);
+                    assert!(reason.tell_en().contains("another screen"), "display {} english", i);
+                    ok += 1;
+                }
+                other => panic!("display case {} got {:?}", i, other),
+            }
+            assert!(log.lock().unwrap().clicks.is_empty());
+            assert!(ilog.lock().unwrap().invoked.is_empty());
+            assert!(lease.home().is_none());
+            count += 1;
+        }
+
+        // 3) 被遮挡 3 例
+        let occluders: [[i32; 4]; 3] = [[120, 110, 160, 130], [100, 100, 120, 110], [190, 130, 210, 150]];
+        for (i, occ) in occluders.iter().enumerate() {
+            let fresh = base_snapshot(100 + count as u64);
+            let mut source = ScriptedSource::new(vec![fresh]).with_occluders(vec![*occ]);
+            let Rig { mut exec, log, ilog, lease, _tx } = rig(fast_cfg(), HOME);
+            let (_tx2, mut feed) = empty_feed();
+            let out = exec.execute(&decision, &req, &base, None, None, &mut source, &mut feed);
+            match out {
+                ExecOutcome::Aborted { reason, fresh: Some(_) } if reason == AbortReason::Obstructed => {
+                    assert!(reason.tell().contains("挡住"), "occluded {} plain words", i);
+                    assert!(reason.tell_en().contains("covered"), "occluded {} english", i);
+                    ok += 1;
+                }
+                other => panic!("occluded case {} got {:?}", i, other),
+            }
+            assert!(log.lock().unwrap().clicks.is_empty());
+            assert!(ilog.lock().unwrap().invoked.is_empty());
+            assert!(lease.home().is_none());
+            count += 1;
+        }
+
+        assert_eq!(count, 9);
+        assert_eq!(ok, 9, "3 + 3 + 3 cases refused with a plain reason 9/9");
+    }
+
+    #[test]
+    fn gesture_five_cases_each_land_and_timing_20_of_20() {
+        let cfg = gesture_cfg();
+        let ct = cfg.gesture;
+        let tol = 70u64; // 计时容差（CI 定时器粒度较粗）
+        let mut ok = 0usize;
+
+        // 双击 5 例
+        for i in 0..5i32 {
+            let at = (120 + i * 40, 140 + i * 12);
+            let Rig { mut exec, log, lease, _tx, .. } = rig(cfg.clone(), HOME);
+            let (_t, mut feed) = empty_feed();
+            let out = exec.gesture(&Gesture::DoubleClick { at }, &mut feed);
+            assert!(matches!(out, ExecOutcome::Done { route: Route::Gesture, .. }), "{:?}", out);
+            let l = log.lock().unwrap();
+            assert_eq!((l.presses.len(), l.releases.len()), (2, 2), "case {}", i);
+            assert!(l.clicks.is_empty());
+            for (p, b) in &l.presses {
+                assert!(near_pt(*p, at) <= 2, "double land {} px off", near_pt(*p, at));
+                assert_eq!(*b, MouseButton::Left);
+            }
+            let downs = stamps_of(&l, "down");
+            let ups = stamps_of(&l, "up");
+            let d01 = ups[0].duration_since(downs[0]);
+            let gap = downs[1].duration_since(ups[0]);
+            let d23 = ups[1].duration_since(downs[1]);
+            assert!(within_tol(d01, ct.hold_ms, tol), "case {}: down-up {:?}", i, d01);
+            assert!(within_tol(gap, ct.double_gap_ms, tol), "case {}: gap {:?}", i, gap);
+            assert!(within_tol(d23, ct.hold_ms, tol), "case {}: second down-up {:?}", i, d23);
+            assert_eq!(l.cursor, HOME, "pointer must be given back");
+            drop(l);
+            assert!(lease.home().is_none());
+            ok += 1;
+        }
+
+        // 滚动 5 例
+        for (i, (down, notches)) in [(true, 3u32), (false, 5), (true, 1), (false, 12), (true, 7)].iter().enumerate() {
+            let at = (200 + i as i32 * 20, 150);
+            let Rig { mut exec, log, lease, _tx, .. } = rig(cfg.clone(), HOME);
+            let (_t, mut feed) = empty_feed();
+            let out = exec.gesture(&Gesture::Scroll { at, down: *down, notches: *notches }, &mut feed);
+            assert!(matches!(out, ExecOutcome::Done { route: Route::Gesture, .. }), "{:?}", out);
+            let l = log.lock().unwrap();
+            assert_eq!(l.wheels.len(), *notches as usize, "scroll count case {}", i);
+            assert!(l.wheels.iter().all(|d| *d == if *down { -120 } else { 120 }), "scroll delta case {}", i);
+            assert!(l.presses.is_empty() && l.releases.is_empty());
+            let ws = stamps_of(&l, "wheel");
+            for w in ws.windows(2) {
+                let gap = w[1].duration_since(w[0]);
+                assert!(within_tol(gap, ct.notch_ms, tol), "scroll case {}: gap {:?}", i, gap);
+            }
+            assert!(near_pt(l.cursor, at) <= 2 || l.cursor == HOME, "scroll land case {}", i);
+            drop(l);
+            assert!(lease.home().is_none());
+            ok += 1;
+        }
+
+        // 拖动 5 例
+        let drags: [((i32, i32), (i32, i32), bool); 5] = [
+            ((60, 60), (360, 200), false),
+            ((400, 280), (140, 90), true),
+            ((100, 100), (101, 101), false),
+            ((20, 20), (900, 800), false),
+            ((700, 600), (200, 520), true),
+        ];
+        for (i, (from, to, slow)) in drags.iter().enumerate() {
+            let Rig { mut exec, log, lease, _tx, .. } = rig(cfg.clone(), HOME);
+            let (_t, mut feed) = empty_feed();
+            let out = exec.gesture(&Gesture::Drag { from: *from, to: *to, slow: *slow }, &mut feed);
+            assert!(matches!(out, ExecOutcome::Done { route: Route::Gesture, .. }), "{:?}", out);
+            let l = log.lock().unwrap();
+            assert_eq!((l.presses.len(), l.releases.len()), (1, 1), "drag case {}", i);
+            assert_eq!(l.presses[0].0, *from, "drag must press at the start");
+            assert!(near_pt(l.releases[0].0, *to) <= 2, "drag landed {} px off", near_pt(l.releases[0].0, *to));
+            let dist = (((to.0 - from.0) as f64).powi(2) + ((to.1 - from.1) as f64).powi(2)).sqrt();
+            let want = ct.take_ms + gesture::drag_duration_ms(dist, *slow, &ct) + ct.drop_ms;
+            let down = stamps_of(&l, "down")[0];
+            let up = stamps_of(&l, "up")[0];
+            let run = up.duration_since(down);
+            assert!(within_tol(run, want, tol * 2), "drag case {}: down-up {:?} vs {} ms", i, run, want);
+            assert_eq!(l.cursor, HOME);
+            drop(l);
+            assert!(lease.home().is_none());
+            ok += 1;
+        }
+
+        // 长按 5 例
+        for i in 0..5i32 {
+            let at = (80 + i * 50, 90 + i * 20);
+            let Rig { mut exec, log, lease, _tx, .. } = rig(cfg.clone(), HOME);
+            let (_t, mut feed) = empty_feed();
+            let out = exec.gesture(&Gesture::LongPress { at }, &mut feed);
+            assert!(matches!(out, ExecOutcome::Done { route: Route::Gesture, .. }), "{:?}", out);
+            let l = log.lock().unwrap();
+            assert_eq!((l.presses.len(), l.releases.len()), (1, 1));
+            assert!(near_pt(l.presses[0].0, at) <= 2);
+            let down = stamps_of(&l, "down")[0];
+            let up = stamps_of(&l, "up")[0];
+            let hold = up.duration_since(down);
+            assert!(within_tol(hold, ct.long_press_ms, tol), "long press case {}: {:?}", i, hold);
+            assert_eq!(l.cursor, HOME);
+            drop(l);
+            assert!(lease.home().is_none());
+            ok += 1;
+        }
+
+        assert_eq!(ok, 20, "double/scroll/drag/long-press 5 each = 20/20");
+    }
+
+    #[test]
+    fn user_touch_during_gestures_stops_within_100ms_and_returns_pointer_with_no_stuck_key_10_of_10() {
+        let mut ok = 0usize;
+        let mut worst = Duration::ZERO;
+        for trial in 0..10usize {
+            let g = match trial % 5 {
+                0 | 1 => Gesture::Drag { from: (50, 50), to: (450, 250), slow: false },
+                2 => Gesture::Scroll { at: (300, 300), down: true, notches: 12 },
+                3 => Gesture::DoubleClick { at: (300, 200) },
+                _ => Gesture::LongPress { at: (200, 200) },
+            };
+            let Rig { mut exec, log, lease, _tx, .. } = rig(gesture_cfg(), HOME);
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let mut feed = ChannelFeed::new(rx);
+                exec.gesture(&g, &mut feed)
+            });
+            // 等手势真正动起来（第一下按下），再随机一点时间后注入用户接管。
+            let start = Instant::now();
+            while log.lock().unwrap().stamps.is_empty() && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(8 + trial as u64 * 6));
+            let sent = Instant::now();
+            let _ = tx.send(InputEvent::Takeover {
+                touch: crate::input_hook::Touch::Click,
+                at: Instant::now(),
+            });
+            let out = handle.join().unwrap();
+            let latency = sent.elapsed();
+            worst = worst.max(latency);
+            assert!(matches!(out, ExecOutcome::Paused { .. }), "trial {}: {:?}", trial, out);
+            assert!(
+                latency <= Duration::from_millis(100),
+                "trial {}: pause latency {:?} > 100 ms",
+                trial,
+                latency
+            );
+            let l = log.lock().unwrap();
+            assert_eq!(l.cursor, HOME, "trial {}: pointer must be back home", trial);
+            assert_eq!(l.set_cursors.last(), Some(&HOME), "trial {}: pointer returned", trial);
+            assert_eq!(
+                l.presses.len(),
+                l.releases.len(),
+                "trial {}: a mouse button was left held down",
+                trial
+            );
+            drop(l);
+            assert!(lease.home().is_none(), "trial {}: lease must be released", trial);
+            assert!(lease.held_keys().is_empty(), "trial {}: no key may stay held", trial);
+            assert!(!lease.keys_held());
+            ok += 1;
+        }
+        println!("GESTURE_PAUSE worst_latency_ms={}", worst.as_millis());
+        assert_eq!(ok, 10, "10/10 stopped within 100 ms, pointer back, 0 stuck key");
+    }
+
+    #[test]
+    fn elevated_target_is_refused_with_plain_reason_and_no_attempt_3_of_3() {
+        let base = base_snapshot(1);
+        let decision = skip_click_decision();
+        let mut ok = 0usize;
+        for i in 0..3usize {
+            let (req, snap, kind) = match i {
+                0 => (click_request(), base.clone(), "click"),
+                1 => {
+                    let mut s = base.clone();
+                    if let UiaChannel::Tree(t) = &mut s.uia {
+                        t.nodes[1] = ok_node_with("OK", OK_RECT, true);
+                    }
+                    (click_request(), s, "uia")
+                }
+                _ => (
+                    ActionRequest::new(ActionKind::Type, TargetQuery::by_name("OK")),
+                    base.clone(),
+                    "type",
+                ),
+            };
+            let mut source = ScriptedSource::new(vec![snap.clone()]).with_admin(vec![HWND_A]);
+            let Rig { mut exec, log, ilog, lease, _tx } = rig(fast_cfg(), HOME);
+            let (_t, mut feed) = empty_feed();
+            let out = exec.execute(&decision, &req, &snap, None, Some("hello"), &mut source, &mut feed);
+            match out {
+                ExecOutcome::Aborted { reason, fresh: None } if reason == AbortReason::OutOfReach => {
+                    assert!(reason.tell().contains("管理员"), "{}: plain words", kind);
+                    assert!(reason.tell_en().contains("administrator"), "{}: english", kind);
+                    ok += 1;
+                }
+                other => panic!("{} case got {:?}", kind, other),
+            }
+            assert_eq!(source.admin_calls, 1, "{}: admin checked once", kind);
+            assert_eq!(source.fresh_calls, 0, "{}: no fresh snapshot needed, refused up front", kind);
+            let l = log.lock().unwrap();
+            assert!(l.set_cursors.is_empty(), "{}: pointer must not move", kind);
+            assert!(l.clicks.is_empty(), "{}: no click", kind);
+            assert!(l.presses.is_empty() && l.wheels.is_empty(), "{}: no input", kind);
+            assert!(l.typed.is_empty() && l.key_downs.is_empty(), "{}: no key", kind);
+            drop(l);
+            assert!(ilog.lock().unwrap().invoked.is_empty(), "{}: no UIA call", kind);
+            assert!(lease.home().is_none());
+        }
+        assert_eq!(ok, 3, "elevated target refused 3/3 with reason, no attempt");
     }
 }
