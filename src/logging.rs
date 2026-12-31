@@ -56,6 +56,16 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticEntry] = &[
         desensitize: "token/key/password/secret/authorization/pat",
         evictable: true,
     },
+    DiagnosticEntry {
+        file_name: "crash.log",
+        desensitize: "token/key/password/secret/authorization/pat/sk-",
+        evictable: true,
+    },
+    DiagnosticEntry {
+        file_name: "usage.jsonl",
+        desensitize: "仅时间/动作/字符数，无内容",
+        evictable: true,
+    },
 ];
 
 pub fn registered(file_name: &str) -> bool {
@@ -218,5 +228,46 @@ impl Logger {
             exported += 1;
         }
         Ok(exported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_keeps_at_most_three_old_files() {
+        let dir = std::env::temp_dir().join(format!("handeye_rot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logger = Logger::init(&dir).unwrap();
+        let pad = "y".repeat(300);
+        // enough to rotate several times: 4+ files worth
+        for i in 0..1400 {
+            logger
+                .log(Channel::System, &format!("line={} {}", i, pad))
+                .unwrap();
+        }
+        let mut names: Vec<String> = fs::read_dir(dir.join("logs"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("system.log"))
+            .collect();
+        names.sort();
+        assert!(names.contains(&"system.log".to_string()));
+        let rotated: Vec<&String> = names.iter().filter(|n| *n != "system.log").collect();
+        assert_eq!(rotated.len(), MAX_ROTATIONS, "rotated files: {:?}", rotated);
+        assert!(!names.contains(&"system.log.4".to_string()));
+        for n in &names {
+            let size = fs::metadata(dir.join("logs").join(n)).unwrap().len();
+            assert!(size <= MAX_FILE_BYTES, "{} too big: {}", n, size);
+        }
+    }
+
+    #[test]
+    fn new_logs_are_registered_in_diagnostic_export() {
+        for name in ["system.log", "operation.log", "ai.log", "crash.log", "usage.jsonl"] {
+            assert!(registered(name), "{} not registered", name);
+        }
     }
 }

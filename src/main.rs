@@ -13,12 +13,14 @@ mod overlay;
 mod png;
 mod pointer_lease;
 mod phrases;
+mod privacy;
 mod push_to_talk;
 mod settings;
 mod settings_window;
 mod snapshot;
 mod transcriber;
 mod uia;
+mod usage;
 mod wire;
 
 use agent::{Agent, AgentEvent, Budget, StepOutcome, StepRunner};
@@ -817,6 +819,138 @@ fn cmd_ai_edit(root: &Path) -> i32 {
     0
 }
 
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cmd_secret(root: &Path, args: &[String]) -> i32 {
+    match args.first().map(|s| s.as_str()).unwrap_or("") {
+        "set" => {
+            let name = match args.get(1) {
+                Some(n) => n.clone(),
+                None => {
+                    println!("usage: handeye secret set <name>   (密钥值从标准输入读入，不回显)");
+                    return 2;
+                }
+            };
+            use std::io::Read;
+            let mut buf = String::new();
+            if std::io::stdin().read_to_string(&mut buf).is_err() {
+                println!("SECRET_FAIL read_stdin");
+                return 1;
+            }
+            let value = buf.trim().to_string();
+            if value.is_empty() {
+                println!("SECRET_FAIL empty");
+                return 2;
+            }
+            match privacy::save_secret(root, &name, &value) {
+                Ok(path) => {
+                    if let Ok(l) = Logger::init(root) {
+                        let _ = l.log(Channel::Operation, &format!("secret saved name={}", name));
+                    }
+                    println!("SECRET_SAVED name={} path={}", name, path.strip_prefix(root).unwrap_or(&path).display());
+                    0
+                }
+                Err(e) => {
+                    println!("SECRET_FAIL {}", e);
+                    1
+                }
+            }
+        }
+        "status" => {
+            let names = privacy::list_secrets(root);
+            println!("SECRET_STORED count={} names={}", names.len(), names.join(","));
+            0
+        }
+        "remove" => {
+            let name = match args.get(1) {
+                Some(n) => n.clone(),
+                None => return 2,
+            };
+            match privacy::remove_secret(root, &name) {
+                Ok(true) => {
+                    println!("SECRET_REMOVED name={}", name);
+                    0
+                }
+                _ => {
+                    println!("SECRET_NOT_FOUND name={}", name);
+                    1
+                }
+            }
+        }
+        _ => {
+            println!("usage: handeye secret set <name> | status | remove <name>");
+            2
+        }
+    }
+}
+
+fn cmd_usage(root: &Path, args: &[String]) -> i32 {
+    match args.first().map(|s| s.as_str()).unwrap_or("") {
+        "prune" => {
+            let removed = usage::prune(root, now_unix(), usage::RETENTION_DAYS);
+            println!(
+                "USAGE prune removed={} kept={} retention_days={}",
+                removed,
+                usage::entry_count(root),
+                usage::RETENTION_DAYS
+            );
+            0
+        }
+        _ => {
+            println!(
+                "USAGE entries={} retention_days={}",
+                usage::entry_count(root),
+                usage::RETENTION_DAYS
+            );
+            0
+        }
+    }
+}
+
+
+/// `handeye idle --seconds N`: stay in the event loop doing nothing (used by the lightweight
+/// measurement). Idle = blocking receive, zero polling.
+fn cmd_idle(root: &Path, args: &[String]) -> i32 {
+    let mut seconds = 3600u64;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--seconds" {
+            if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                seconds = v;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    let log = Logger::init(root).ok();
+    if let Some(l) = &log {
+        let _ = l.log(Channel::System, &format!("idle start seconds={}", seconds));
+    }
+    struct NullRunner;
+    impl StepRunner for NullRunner {
+        fn execute(&mut self, _step: &ActionStep) -> StepOutcome {
+            StepOutcome::Done
+        }
+    }
+    let mut ag = Agent::new(Box::new(NullRunner), Budget::default(), log);
+    let (tx, rx) = channel::<AgentEvent>();
+    let h = std::thread::spawn(move || {
+        ag.run(&rx);
+        ag
+    });
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    let _ = tx.send(AgentEvent::Quit);
+    let _ = h.join();
+    println!("IDLE_DONE seconds={}", seconds);
+    0
+}
+
 fn cmd_mic() -> i32 {
     let n = mic::device_count();
     match mic::probe(1000) {
@@ -912,9 +1046,13 @@ fn main() {
         "suite" => std::process::exit(cmd_suite(&root)),
         "ui" => std::process::exit(cmd_ui(&root)),
         "ai-edit" => std::process::exit(cmd_ai_edit(&root)),
+        "secret" => std::process::exit(cmd_secret(&root, &args[2..])),
+        "idle" => std::process::exit(cmd_idle(&root, &args[2..])),
+        "usage" => std::process::exit(cmd_usage(&root, &args[2..])),
         _ => {}
     }
     report_settings_issue(&root);
+    let _ = usage::prune(&root, now_unix(), usage::RETENTION_DAYS);
     enable_dpi_awareness();
     let logger = Logger::init(&root).expect("init logger");
     logger
