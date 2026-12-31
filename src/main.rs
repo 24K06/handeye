@@ -16,6 +16,7 @@ mod pointer_lease;
 mod phrases;
 mod privacy;
 mod push_to_talk;
+mod replay;
 mod settings;
 mod settings_window;
 mod snapshot;
