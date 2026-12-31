@@ -1,4 +1,6 @@
 mod agent;
+mod annotate;
+mod annotate_window;
 mod ball;
 mod capture;
 mod crash;
@@ -22,6 +24,7 @@ mod replay;
 mod settings;
 mod settings_window;
 mod snapshot;
+mod track;
 mod transcriber;
 mod uia;
 mod update;
