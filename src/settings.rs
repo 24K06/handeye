@@ -305,6 +305,13 @@ pub fn export_ai_text(root: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repo_defaults_templates_match_builtin_defaults() {
+        // 仓库里的模板就是“恢复默认”写出来的内容，两处不一致 CI 会直接红
+        assert_eq!(include_str!("../defaults/settings.toml"), super::DEFAULT_SETTINGS_TEXT);
+        assert_eq!(include_str!("../defaults/prompts/system.txt"), super::default_prompt_text());
+    }
+
     use super::*;
     use std::path::PathBuf;
 
