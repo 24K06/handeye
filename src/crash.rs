@@ -251,7 +251,7 @@ mod tests {
         uninstall_panic_hook();
         let text = fs::read_to_string(crashes_path(&dir)).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 5, "5 次崩溃 5 条记录：{text}");
+        // 同一个进程里别的测试也可能故意 panic（被 catch_unwind 接住），所以只按线程名认这 5 条
         let mut ok = 0;
         for name in ["t1", "t2", "t3", "t4", "t5"] {
             let line = lines
@@ -267,6 +267,7 @@ mod tests {
             }
         }
         assert_eq!(ok, 5, "5 条都要字段齐：{text}");
+        assert!(lines.len() >= 5, "至少 5 条：{text}");
         assert!(!text.contains("银行卡密码"), "语音原文进了崩溃记录：{text}");
         assert!(!text.contains(&tok), "令牌进了崩溃记录：{text}");
         // 可导出：诊断导出器带出 crashes.jsonl，且登记表里有它
@@ -275,7 +276,12 @@ mod tests {
         let n = logger.export(&out).unwrap();
         assert!(n >= 1, "导出数 {}", n);
         let exported = fs::read_to_string(out.join(CRASH_FILE)).unwrap_or_default();
-        assert_eq!(exported.lines().count(), 5, "导出的崩溃记录行数不对");
+        for name in ["t1", "t2", "t3", "t4", "t5"] {
+            assert!(
+                exported.contains(&format!("\"thread\":\"{name}\"")),
+                "导出的崩溃记录缺 {name}"
+            );
+        }
         let reg = fs::read_to_string(out.join("_registry.txt")).unwrap();
         assert!(reg.contains("crashes.jsonl"), "登记表缺 crashes.jsonl");
         // 封顶 1MB：写满后再崩一次就从新的开始
