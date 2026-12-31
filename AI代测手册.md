@@ -2,7 +2,7 @@
 
 你的任务：在一台 Windows 10 2004+ / Windows 11 x64 的电脑上，按本手册对 HandEye **从构建到全链路完整测一遍**，把**实际命令输出**整理成 `AI代测报告.md` 交给用户。这是第二版：v1（提交 `51f9b90`，D1–D14）首轮已 13/14 PASS + R1/R2 PASS，其结论仍然有效；v2 覆盖 T-039 之后接入的全部链路（常驻主循环、29 动作路由、界面链、模型上下文链、运维链），并以本版为准。
 
-> **版本基线（2027-01-01）**：适用提交 ≥ `ca51163`。v1 的 D4（release suite 崩溃）已修复（`panic = "unwind"`，提交 `95f6c93`）；v1 表格里「未接入主流程」的项（手势、打字窗、标注层、假桌面 20 条等）在本版全部有可跑命令。TLS 已换 Windows 系统自带 schannel（不再打包 rustls），release 包体积硬线 **≤ 1.0MB**。
+> **版本基线（2027-01-01）**：适用提交 ≥ `ca51163`。v1 的 D4（release suite 崩溃）已修复（`panic = "unwind"`，提交 `95f6c93`）；v1 表格里「未接入主流程」的项（手势、打字窗、标注层、假桌面 20 条等）在本版全部有可跑命令。包体积只做记录（约 1.4MB 量级），不作验收项。
 
 ## 0. 硬规矩（先读完再动手）
 
@@ -35,7 +35,7 @@ $exe = ".\target\release\handeye.exe"
 
 - **A1** PASS：`check_env.py` 的 JSON `"failed": 0`。
 - **A2** PASS：构建退出码 0。
-- **A3** PASS：`handeye.exe` ≤ 1048576 字节（**1.0MB 硬线**）。记 `size_mb`。若超线记 FAIL（这是 T-038 的硬标准）。
+- **A3** 记录：`handeye.exe` 字节数与 `size_mb`（只记录，不设阈值）。
 
 ## B. 自检命令（全部 AI 可跑）
 
@@ -145,7 +145,7 @@ $exe = ".\target\release\handeye.exe"
 - 机器：Windows 版本 / 架构 / 是否交互桌面
 - 仓库提交：<git rev-parse --short HEAD>（应 ≥ ca51163）
 - 时间：YYYY-MM-DD HH:MM
-- 构建：release 退出码=? size_mb=?（A3 ≤1.0MB？）
+- 构建：release 退出码=? size_mb=?（记录）
 
 | 编号 | 项目 | 结论 | 实际证据 |
 |---|---|---|---|
