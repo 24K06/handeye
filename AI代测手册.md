@@ -1,189 +1,167 @@
-# HandEye AI 代测手册（给在 Windows 上代测的 AI 看）
+# HandEye AI 代测手册 v2（全量完整版，给在 Windows 上代测的 AI 看）
 
-你的任务：在一台 Windows 10 2004+ / Windows 11 x64 的电脑上，按本手册逐条运行 HandEye 的自检与命令行实测，把**实际命令输出**整理成一份 `AI代测报告.md` 交给用户。目标是替用户跑掉不需要真人动手的那部分「本机待办」。
+你的任务：在一台 Windows 10 2004+ / Windows 11 x64 的电脑上，按本手册对 HandEye **从构建到全链路完整测一遍**，把**实际命令输出**整理成 `AI代测报告.md` 交给用户。这是第二版：v1（提交 `51f9b90`，D1–D14）首轮已 13/14 PASS + R1/R2 PASS，其结论仍然有效；v2 覆盖 T-039 之后接入的全部链路（常驻主循环、29 动作路由、界面链、模型上下文链、运维链），并以本版为准。
 
-> **版本提示（2027-01-01，提交 `95f6c93`）**：首轮代测（提交 `51f9b90`）的 D4 在 release 版失败，根因是 `Cargo.toml` 的 `panic = "abort"` 使 `case_crash_fallback` 注入的 panic 无法被 `catch_unwind` 接住，进程直接 0xC0000409 退出。现已改为 `panic = "unwind"`，请重编 release 后重跑 D4 与 D7；其余 D1–D14、R1–R2 首轮已 PASS（真 Key 链路 DeepSeek 一家通过）。
+> **版本基线（2027-01-01）**：适用提交 ≥ `ca51163`。v1 的 D4（release suite 崩溃）已修复（`panic = "unwind"`，提交 `95f6c93`）；v1 表格里「未接入主流程」的项（手势、打字窗、标注层、假桌面 20 条等）在本版全部有可跑命令。TLS 已换 Windows 系统自带 schannel（不再打包 rustls），release 包体积硬线 **≤ 1.0MB**。
 
 ## 0. 硬规矩（先读完再动手）
 
-1. **只读验收，不改产品代码**：不要修改仓库里的源码/脚本/配置模板，不要 `git commit`、`git push`、不要发版、不要上传任何东西、不要动发布仓。
-2. **不要用用户的真实数据目录**：所有会写文件的命令都用隔离目录。在 PowerShell 里先设环境变量，后续每个新开的 PowerShell 窗口都要重新设：
+1. **只读验收，不改产品代码**：不要修改仓库里的源码/脚本/配置模板，不要 `git commit`、`git push`、不要发版、不要上传任何东西。
+2. **不要用用户的真实数据目录**：所有会写文件的命令都用隔离目录。每个新开的 PowerShell 窗口都要重新设：
    ```powershell
    $env:HANDEYE_ROOT = "$env:TEMP\handeye-ai-test"
    ```
-   `handeye` 的数据（`settings.toml`、`logs/`、`prompts/`、`secrets/` 等）全部落到这个目录；不要用仓库根目录当 `HANDEYE_ROOT`，也不要在仓库根目录直接跑 `handeye restore`（会覆盖用户改过的配置）。
-3. **不要执行 `handeye run ... --execute`**，也不要运行任何会真的发送鼠标键盘事件的命令（`--execute` 会真操作桌面）。只做 dry-run（不带 `--execute`）。
-4. **不要读/打印 Key**：不打印环境变量里的 Key，不打开用户 `secrets/`；只用 `handeye secret` 自己造一个测试值验证 DPAPI。
-5. **不编造**：每条结论只写命令行**真实输出**或文件里**真实看到**的内容；条件不具备（没有交互桌面、没有签名证书、没有真麦克风、没有真模型 Key）就记 `BLOCKED` 并写清缺什么，不要猜 PASS。
-6. 会花时间的测试（30 分钟 `watch`、正式 5 分钟×3 轮 `lightweight`）可以跑，但先告诉用户预计时长；不要静默等待几十分钟。
-7. 报告文件写到仓库根目录的 `AI代测报告.md`（未跟踪文件，不要提交）。
+   不要用仓库根目录当 `HANDEYE_ROOT`，不要在仓库根目录跑 `handeye restore`。
+3. **不要执行 `handeye run ... --execute`**，也不要运行任何会真的点击/拖动用户桌面的命令。dry-run（不带 `--execute`）随便跑。唯一例外：C5 允许用 SendKeys 只发 **F8** 和 **Esc** 两个键（它们只作用于 HandEye 自己的热键/打字窗，不碰桌面）。
+4. **不要读/打印 Key**：不打印环境变量里的 Key，不打开用户 `secrets/`；只用 `handeye secret` 自己造测试值。
+5. **不编造**：结论只写命令真实输出；条件不具备就记 `BLOCKED` 并写清缺什么。
+6. 会花时间的测试（180 秒空闲清场、30 分钟 `watch`、`lightweight`）先告诉用户预计时长再跑，不要静默等待。
+7. 真模型 Key 只在用户明确给过（环境变量已配）时才用于 R 系列；`spend_limit_usd` 先调小再跑花费相关项，避免真花钱。
+8. 报告写到仓库根目录 `AI代测报告.md`（未跟踪文件，不要提交）。
 
-## 1. 环境与构建
-
-假设仓库在 `C:\handeye`（以实际路径为准），PowerShell 进到仓库根目录：
+## A. 环境与构建
 
 ```powershell
-Set-Location C:\handeye
+Set-Location C:\handeye      # 以实际路径为准
 $env:HANDEYE_ROOT = "$env:TEMP\handeye-ai-test"
 Remove-Item -Recurse -Force $env:HANDEYE_ROOT -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $env:HANDEYE_ROOT | Out-Null
 
-python scripts\check_env.py          # 空跑环境自检：Rust / VS2022 C++ 生成工具 / WebView2 / cmake，输出 JSON，failed 应为 0
-cargo build --release                # 产出 target\release\handeye.exe
+python scripts\check_env.py          # A1
+cargo build --release                # A2 → target\release\handeye.exe
+(Get-Item .\target\release\handeye.exe).Length   # A3 包体积
 $exe = ".\target\release\handeye.exe"
 ```
 
-- 记下 `check_env.py` 的 JSON 里 `passed/failed`；`cargo build --release` 的退出码与 `.exe` 字节数（应 ≤10MB，记 `size_mb`）。
+- **A1** PASS：`check_env.py` 的 JSON `"failed": 0`。
+- **A2** PASS：构建退出码 0。
+- **A3** PASS：`handeye.exe` ≤ 1048576 字节（**1.0MB 硬线**）。记 `size_mb`。若超线记 FAIL（这是 T-038 的硬标准）。
 
-## 2. 逐条测试
+## B. 自检命令（全部 AI 可跑）
 
-每条格式：**编号｜对应待办｜命令/操作｜判 PASS 的条件｜记什么**。命令前都先确认 `$env:HANDEYE_ROOT` 已设好（当前窗口）。
+| 编号 | 命令 | PASS 条件 | 记什么 |
+|---|---|---|---|
+| B1 | `& $exe check` | `CHECK ok=6 fail=0 secret_hits=0` | 整行 |
+| B2 | `& $exe --selftest` | `SELFTEST_OK rotations_present=true ... exported=...`，无 `SELFTEST_FAIL` | 整行 |
+| B3 | `& $exe suite` | 6 行 `SUITE_CASE ... ok`，`SUITE total=6 passed=6 failed=0`（**release 下必须过**，v1 的 D4 已修复） | `SUITE` 行 |
+| B4 | `& $exe prompt` | 输出非空、无 `{{`/`{preferences}` 残留标记；`$env:HANDEYE_ROOT\prompts\` 下有 4 个场景文件 | 文件名列表 |
+| B5 | `& $exe mic` | `MIC devices=N peak_level=...`（无设备时 `error=` 也要如实记） | 整行 |
+| B6 | `& $exe idle --seconds 5` | `IDLE_DONE seconds=5`；`logs\run-*.jsonl` 新增且含 `idle start` | 整行 |
+| B7 | `& $exe watch --idle 3 --seconds 5 --fps 30` | `WATCH ... idle_frames=0 rate=27~33 after_stop_frames=frames lost=0` | 整行 |
+| B8 | `& $exe bench` | `BENCH_OK pages=10 hits=10/10 ... p50_ms=... p90_ms=...`，退出码 0；有 10 行表格 | 整行 + p50/p90 |
+| B9 | `& $exe start-menu 记事本 计算器 画图 命令提示符 文件资源管理器 控制面板 任务管理器 设置 Microsoft Edge Google Chrome Word Excel PowerPoint 微信 QQ 网易云音乐 Visual Studio Code 计算器 截图工具 邮件` | 输出逐个 `FOUND 名字=路径` / `MISS 名字`，最后 `STARTMENU_OK n/20`，**n ≥ 18**（退出码 0） | `STARTMENU_OK` 行 + MISS 清单 |
+| B10 | `& $exe export` | `EXPORT_OK files=N dir=...`；`$env:HANDEYE_ROOT\diagnostic_export\` 下：`logs\` 含 `run-*.jsonl` 与 `crashes.jsonl`（跑过 B3 后）、`settings.toml`、`prompts\` 4 个文件、`MANIFEST.txt` 列出全部文件与脱敏规则 | `EXPORT_OK` 行 + MANIFEST 关键行 |
+| B11 | `"test-value-123" \| & $exe secret set demo` → `secret status` → `secret remove demo` | `SECRET_SAVED`→`SECRET_STORED count=1`→`SECRET_REMOVED`→`count=0`；`secrets\demo.dpapi` 搜不到明文 | 各行 |
+| B12 | `python scripts\diagnostics.py` | `REGISTERED=... COVERAGE=100.0% SECRET_HITS=0` | 两行 |
+| B13 | `& $exe restore` | 打印 `RESTORE file=...`；`settings.toml` 与 `prompts\` 4 文件回默认；`backups\restore_*\` 有备份 | 关键行 |
 
-### D1 环境自检
-- 命令：`python scripts\check_env.py`
-- PASS：最后输出的 JSON `"failed": 0`。
-- 记：`passed`、`failed` 数字与失败项名字。
+## C. 常驻主循环（`handeye daemon`）
 
-### D2 发布前本地自检 `handeye check`
-- 命令：`& $exe check`
-- PASS：输出 `CHECK ok=6 fail=0 secret_hits=0`（`secret_hits` 必须为 0）。
-- 记：整行输出。
-
-### D3 日志自检 `--selftest`
-- 命令：`& $exe --selftest`
-- PASS：打印 `SELFTEST_OK rotations_present=true last_size=... exported=...`（没有 `SELFTEST_FAIL`）。
-- 记：整行输出（`exported=` 与 `files=`）。
-
-### D4 六类故障注入 `handeye suite`
-- 命令：`& $exe suite`
-- PASS：6 行 `SUITE_CASE <名字> ok`，最后 `SUITE total=6 passed=6 failed=0`。
-- 记：`SUITE total=...` 行与是否有 `fail` 行。
-
-### D5 提示词分场景（T-036 可代跑部分）
-都在隔离的 `$env:HANDEYE_ROOT` 里做：
-1. 先运行 `& $exe prompt`（会按内置默认补写 `prompts\` 下 4 个文件）→ 输出非空，且**不含** `{{`、`{{/`、`{preferences}` 这些未渲染标记；也不含以 `//` 开头的说明行。
-   PASS：输出里有中文主提示语句、无残留标记。
-2. 检查 `$env:HANDEYE_ROOT\prompts\` 下有 `system.txt`、`relook.txt`、`annotate.txt`、`notes.txt` 四个文件。
-3. 删掉 `$env:HANDEYE_ROOT\prompts\relook.txt`，再跑 `& $exe prompt` → `relook.txt` 被自动补写回来（与 `defaults\prompts\relook.txt` 内容一致，忽略换行差异）。
-4. 把 `$env:HANDEYE_ROOT\prompts\system.txt` 写坏：在文件末尾追加一行 `{{nope}}`，再跑 `& $exe prompt 2>&1` → stderr 出现 `PROMPT_WARN prompts/system.txt:<行号>`（或含 `system.txt:` 的行号提示），stdout 仍打印出可用的主提示词（退回内置默认），不崩溃、退出码 0，且**用户改坏的文件没有被覆盖**。
-5. `& $exe restore` → 打印 `RESTORE file=...`；`prompts\` 下 4 个文件回到默认；`backups\restore_*\` 下留有被改坏文件的备份。
-- PASS：1–5 全满足。记：每步关键输出行、`PROMPT_WARN` 原文。
-
-### D6 运行日志与私密文本（T-037 可代跑部分）
-1. 在 `$env:HANDEYE_ROOT` 写一个 `mock.sse`（**UTF-8 不带 BOM**，块之间空一行）：
+1. **C1 启动**：`Start-Process -FilePath $exe -ArgumentList "daemon" -RedirectStandardOutput "$env:TEMP\daemon_out.txt" -RedirectStandardError "$env:TEMP\daemon_err.txt"`。
+   PASS：**≤ 3 秒**输出文件里出现 `UI_READY state=idle`；小球出现在屏幕顶部。记启动耗时。
+2. **C2 单实例**：立刻再跑 `& $exe daemon`。
+   PASS：第二个进程打印 `UI_ALREADY_RUNNING woken=true` 后退出，`(Get-Process handeye).Count` 为 1。
+3. **C3 空闲不占麦**：daemon 空转 60 秒后查日志。
+   PASS：`logs\run-*.jsonl` 里 `mic open` 条数为 **0**（没人说话就不开麦）。
+4. **C4 空闲 180 秒回待命**：让 daemon 继续跑满 180 秒无操作，然后查 `run-*.jsonl`。
+   PASS：出现恰好 **1 条** `idle clear`，之后无其他阶段日志。可把等待与 C5 排队做，省时间。
+5. **C5 热键→开麦→松手→丢话提示（SendKeys，只许 F8/Esc）**：
+   ```powershell
+   Add-Type -AssemblyName System.Windows.Forms
+   [System.Windows.Forms.SendKeys]::SendWait("{F8}")   # 按下（等待 2 秒）
+   [System.Windows.Forms.SendKeys]::SendWait("{F8}")   # 松开
    ```
-   data: {"choices":[{"delta":{"content":"{\"kind\":\"click\",\"target\":{\"name\":\"确定\"}}"}}]}
+   PASS：`run-*.jsonl` 依次出现 `hotkey down`、`mic open`、`mic close`；没说话时 3 秒内小球状态条出现一句人话（「麦克风没有声音…」类），日志有 `voice silent hint=...`。再来一轮：按下 F8 后等 3 秒按 Esc——记录行为（Esc 只对打字窗生效；对在听状态无影响为正常）。
+6. **C6 热重启**：daemon 活着时往 `$env:HANDEYE_ROOT\settings.toml` 末尾追加一行注释保存，等 3–5 秒。
+   PASS：3 秒内 `system.log`/`run-*.jsonl` 出现 `worker restart reason=settings`，进程 Id 不变（界面不闪不退）；重复 3 次，每次恰好 1 条 `worker restart`。
+7. **C7 关闭**：托盘退出或 `Stop-Process handeye`。
+   PASS：进程退出，无残留 `(Get-Process handeye)`。
 
-   data: {"choices":[{"delta":{"content":"{\"kind\":\"type\",\"target\":{\"name\":\"搜索框\"},\"text\":\"你好世界\"}}"}}]}
+## D. 29 动作路由与执行
 
-   data: [DONE]
-   ```
-   （可以用 python 写：`python -c "import pathlib,os; ..."`，或用记事本存为 UTF-8 无 BOM。）
-2. 跑 dry-run：`& $exe run "打开记事本" --mock "$env:HANDEYE_ROOT\mock.sse"`
-   PASS：打印若干 `ACTION ...` 行（不碰键鼠），退出码 0。
-3. 看 `$env:HANDEYE_ROOT\logs\`：
-   - 有至少一个 `run-*.jsonl`；每行是 JSON，含 `"at"`、`"t"`、`"level"`、`"module"`、`"event"`、`"msg"` 六个键。
-   - 默认 `[log] text` 未开时：日志里语音/打字只出现字数（如 `"chars":7`、`"chars":12`），**不出现** `打开记事本`、`你好世界` 原文（`Select-String` 查不到）。
-   - `system.log`、`operation.log`、`ai.log` 照常存在。
-4. 打开原文开关：在 `$env:HANDEYE_ROOT\settings.toml` 的 `[log]` 段加/改 `text = true`（没有就新建该段），重跑第 2 步，再看新的 `run-*.jsonl`：
-   PASS：出现 `打开记事本` 与 `你好世界` 原文；且日志里仍然没有明文 key（`secret_hits` 见 D2 / `scripts\diagnostics.py`）。
-5. 凭证扫描：`python scripts\diagnostics.py` → 输出 `REGISTERED=... COVERAGE=100.0% SECRET_HITS=0 SCANNED_FILES=...`。
-- PASS：3、4、5 全满足。记：`run-*.jsonl` 文件名、任选一行的前 200 字符、开关前后 `chars` 对比、两行 `diagnostics.py` 输出。
+1. **D1 dry-run 29/29 不丢**：把仓库 `docs` 或 `defaults` 之外的 29 个动作举例（见 `src/action.rs` 的 `NAMES`/`example()`，或直接用下面命令逐个验证）——更简单的做法：写一个 `mock29.sse`（UTF-8 无 BOM），把 29 个动作的 JSON 逐个放进 `data: {"choices":[{"delta":{"content":"<动作JSON>"}}]}` 块里，块间空行，末尾 `data: [DONE]`；然后：
+   `& $exe run "回归" --mock "$env:HANDEYE_ROOT\mock29.sse"`
+   PASS：输出 **29 行** `ACTION ...`（dry-run 不碰键鼠），每个动作名（double_click、drag、annotate、reply…）各出现一次，**没有任何动作被静默丢掉**。退出码 0。
+2. **D2 手势时序与安全拒做**：单测已覆盖（落点 ≤2px 20/20、提权/换窗/换屏/遮挡 12/12），命令行复核：
+   `cargo test gesture_ executor::tests::gesture -- --test-threads=1`（或全量见 H1）。
+   PASS：相关用例全部 `ok`。
+3. **D3 真手势 / 真执行**（真人看着）：需要 `--execute` 与真模型，**AI 不跑**，进 U 清单。
 
-### D7 崩溃记录 `crashes.jsonl`（T-037 可代跑部分）
-- 命令：`& $exe suite`（里面的 `crash_fallback` 会在 `%TEMP%\handeye_fault_crash_<pid>\logs\crashes.jsonl` 注入一次崩溃）
-- 查找：
-  ```powershell
-  Get-ChildItem $env:TEMP -Directory -Filter "handeye_fault_crash_*" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-  ```
-  读该目录下 `logs\crashes.jsonl`。
-- PASS：文件存在且每行是 JSON，含 `"at"`、`"version"`（`"0.0.1 build=1"`）、`"thread"`、`"place"`、`"what"`；文件里不含中文（语音/屏幕原文不落盘）。
-- 记：最新目录名、`crashes.jsonl` 行数、第一行内容。
+## E. 界面链与日志
 
-### D8 DPAPI 密钥存取（T-035 可代跑部分）
-隔离 `$env:HANDEYE_ROOT` 下：
-```powershell
-"test-value-123" | & $exe secret set demo
-& $exe secret status
-Select-String -Path "$env:HANDEYE_ROOT\secrets\demo.dpapi" -Pattern "test-value-123" -ErrorAction SilentlyContinue
-& $exe secret remove demo
-& $exe secret status
-```
-- PASS：`SECRET_SAVED name=demo ...`；`SECRET_STORED count=1 names=demo`；`demo.dpapi` 存在且**搜不到明文** `test-value-123`；`SECRET_REMOVED name=demo`；最后 `SECRET_STORED count=0`。
-- 记：每步输出行与 `Select-String` 是否有匹配（应为无）。
+1. **E1 打字窗 / 音量条 / 标注层 / 说 3 句上屏**：要点小球「输入」、要真人说话与真模型，**AI 不跑**，进 U 清单。
+2. **E2 六段耗时 laps（间接验证）**：用户说过话之后（或代测报告注明等用户跑完 C5+真话），查 `run-*.jsonl`：
+   PASS：每完成一句任务恰好 1 条 `laps task=voice|typed wake_ms=... listen_ms=... first_word_ms=... first_action_ms=... execute_ms=... total_ms=...`，六段之和 = total；取消的任务无 laps。（AI 若只跑过 C5 无任务完成，此项记 BLOCKED 等用户。）
+3. **E3 标注跟踪日志**：有标注期间 `run-*.jsonl` 出现 `track add id=...`；挪动/走丢/回来有 `track moved|lost|back`。（依赖 U 项产生标注后复核日志，AI 可只做日志复核。）
 
-### D9 空闲事件循环
-- 命令：`& $exe idle --seconds 5`
-- PASS：`IDLE_DONE seconds=5`，退出码 0；`$env:HANDEYE_ROOT\logs\` 下出现新的 `run-*.jsonl` 且含 `idle start` 记录。
-- 记：输出行与日志行。
+## F. 模型与上下文链（要真 Key；未给 Key 全部记 BLOCKED）
 
-### D10 连续抓屏自测 `handeye watch`
-- 短跑：`& $exe watch --idle 3 --seconds 5 --fps 30`
-- PASS：输出一行 `WATCH idle_s=3 idle_frames=0 active_s=5 fps_target=30 frames=<约150> rate=<27~33> ... dxgi/gdi ... after_stop_frames=<等于 frames>`。
-  - 判：`idle_frames=0`；`rate` 在 27.0–33.0；`after_stop_frames` 等于 `frames`（停下不再涨）；`lost=0`。
-- 长跑（可选，30 分钟，Q2 条目 1）：`& $exe watch --idle 0 --seconds 1800 --fps 30`，跑前跑后各记一次 `(Get-Process handeye).WorkingSet64`，算增量是否 ≤5%；再 10 分钟记 `Get-Process handeye | Select-Object Id,Handles,WorkingSet64` 与 `WATCH` 行里的 `frames`（`held` 帧逻辑由单测覆盖）。
-- 记：WATCH 整行；长跑的前后内存数字（MB）。
+先在 `$env:HANDEYE_ROOT\settings.toml` 把 `[budget] spend_limit_usd` 改成 `0.000001`（防止真花钱），并把 `[model] service_api` 依次设为 `responses` / `chat` / `messages`（`base` 与 Key 环境变量按用户给的来）：
 
-### D11 单实例与设置热重启（T-034 可代跑部分）
-隔离 `$env:HANDEYE_ROOT` 下：
-1. 启动：`Start-Process -FilePath $exe -ArgumentList "ui"`（窗口会显示约 20 秒后自己退出；先跑一次让 `settings.toml` 生成/存在）。
-2. 立刻再开第二个：`& $exe ui`
-   PASS：屏幕出现 `UI_ALREADY_RUNNING woken=true`（第二个实例唤醒第一个后退出），`(Get-Process handeye).Count` 为 1。
-   （注意第一个 `handeye ui` 输出在它自己的窗口里；若要抓它的输出，用 `Start-Process -RedirectStandardOutput ...`。）
-3. 热重启：在第一个 `handeye ui` 还活着的 20 秒内，往 `$env:HANDEYE_ROOT\settings.toml` 末尾追加一行注释（例如 `# ai-test`）保存；等 3–5 秒；查 `$env:HANDEYE_ROOT\logs\system.log`（及 `run-*.jsonl`）应有 `worker restart reason=settings gen=` 1 条、随后 `worker start gen=` 1 条。
-   PASS：3 秒内出现 `worker restart reason=settings`，且界面进程没有退出/重启（进程 Id 不变）。
-- 记：`UI_ALREADY_RUNNING` 行、进程计数、日志里的 `worker restart` 行。
+1. **F1 三家协议真发**：`& $exe daemon` 起着，用 C5 的 F8 说一句（需要人说话则记 BLOCKED）；**纯命令行替代**：`& $exe run "打开记事本" --mock ...` 不走真网络，不算 F1。若用户已授权真 Key 且允许说话，三家各 1 次：PASS = 日志 `model done api=responses|chat|messages text_chars>0`。
+2. **F2 台账**：发过话后查 `$env:HANDEYE_ROOT\data\costs.jsonl`。
+   PASS：每次任务 1 条（含 model/tokens_in/tokens_out/usd 字段）。
+3. **F3 超预算拒发**：`spend_limit_usd=0.000001` 下真发一次。
+   PASS：日志 `budget denied ...`，小球/界面给出人话，`costs.jsonl` **不**新增。
+4. **F4 超时重试 / 400 去参 / previous 链 / 偏好 / 先想一步**：单测已覆盖（CI），命令行只能真网复核；无真服务时记 BLOCKED，注明用例名与 CI 结果。
 
-### D12 发布干跑（T-015 可代跑部分）
-- 命令：`python scripts\publish.py --dry-run`
-- PASS：退出码 0，输出里“发布动作数 = 0”，没有上传、没有创建/修改发布条目。
-- 若报缺本机签名证书/需要 `setup_signing.ps1`：记 `BLOCKED`（本机没备签名证书，不是产品缺陷），**不要**自行生成证书或 `--publish`。
-- 记：输出末尾摘要。
+## G. 崩溃、脱敏与隐私
 
-### D13 轻量实测（T-013 可代跑，耗时）
-- 试跑（约 3–5 分钟）：`python scripts\lightweight.py --exe target\release\handeye.exe --idle-wait 30`
-- 正式（默认空闲 300 秒 ×3 轮，约 15–20 分钟）：`python scripts\lightweight.py --exe target\release\handeye.exe`
-- PASS：脚本输出判定全 PASS，并生成/更新 `scripts\轻量实测报告.md`（含 3 次原始记录与均值、阈值判定）。
-- 记：均值三行（空闲常驻内存、任务峰值、空闲 CPU）与判定结果；报告路径。
-- 跑之前先告知用户预计时长。
+1. **G1 崩溃记录（release）**：跑 B3 后查 `%TEMP%\handeye_fault_crash_*\logs\crashes.jsonl`（最新目录）。
+   PASS：文件存在，每行 JSON 含 `at/version/thread/place/what`，无中文原文；**进程不 0xC0000409**（suite 正常收尾）。
+2. **G2 语音原文开关**：默认 `[log] text` 关：`run-*.jsonl` 只有 `"chars":N`；打开 `text = true` 重跑 C5 后出现（脱敏后的）原文，但**始终没有明文 Key**（B12 `SECRET_HITS=0`）。
+3. **G3 导出包无明文凭证**：对 B10 的 `diagnostic_export\` 目录跑 `scripts\diagnostics.py` 或全文搜 `sk-`/`ghp_`/`Bearer `。
+   PASS：命中 0。
 
-### D14 全量单测（含交互桌面项）
-- 命令：`cargo test -- --test-threads=1`
-- PASS：全部通过（`test result: ok`，无 failed）。
-- 说明：`snapshot::tests::real_limits_take_effect_on_live_tree` 与 `snapshot::tests::real_window_snapshot_has_tree_frame_and_consistent_identity` 需要**交互式桌面会话**；没有桌面（无头/服务会话）时这两条可能失败，此时记 `BLOCKED（无交互桌面，2 条 snapshot::real_* 未过）`，其余测试结果照记。
-- 记：`test result:` 行（passed/failed/ignored），以及失败用例名字。
+## H. 稳定性与全量回归
 
-## 3. 这些不要做，直接记 BLOCKED（要真人或要条件）
+1. **H1 全量单测**：`cargo test -- --test-threads=1`
+   PASS：离线步 `test result: ok. ≥387 passed; 0 failed`（基线见 CI run；`snapshot::real_*` 2 条在无头会话失败记 BLOCKED，其余必须过）。
+2. **H2 交叉检查**：`cargo check --tests`（Windows 本机即原生）0 错。
+3. **H3 30 分钟观察**：`& $exe watch --idle 0 --seconds 1800 --fps 30`，跑前后各记 `(Get-Process handeye).WorkingSet64`。
+   PASS：`WATCH rate≈30 lost=0`；内存增量 ≤5%（≤96MB）。
+4. **H4 100 次任务回基线**：要真模型连跑 100 次，**AI 不跑**，进 U 清单。
 
-| 范围 | 原因 |
+## U. 只能用户本人测的清单（AI 一律记「待用户」）
+
+| 项 | 为什么 AI 测不了 |
 |---|---|
-| 真麦克风说话（T-022 / T-023 / T-024 语音相关） | 要真人说话、真实底噪、USB 拔插；且 `voice.rs` 采集还没接进主流程 |
-| 真听写/模型服务（T-020/T-025/T-026/T-030/T-032） | 要用户给真 Key 与真网络、会花钱；没授权不要用 |
-| 真鼠标键盘动作（T-031/T-033 及任何 `--execute`） | 会真点真打用户桌面；要真人在旁看着 |
-| 管理员窗口 UIPI（T-033/T-035） | 要以管理员身份开目标窗口，跨权限验证要人配合 |
-| 截图/托盘/悬浮球/设置窗/标注层（T-021/T-024/T-034 界面部分） | 要肉眼/截图判断外观、点击托盘菜单；且设置窗/标注层/打字窗多数还没接主流程 |
-| 发布与更新（T-014/T-015 真发） | 未经用户明确说「发布」一律不做 |
-| 系统代理/注册表（T-027/T-025 注册表 Key） | 改系统代理/读用户 Key 有风险，交本人 |
-| T-019 `Pages`、T-032 `relook` 真帧、T-033 `gesture` 进 29 动作、T-034 真工作线程接 `ThreadWorker` | 当前主流程还没接入，测不了；标 `BLOCKED（未接入主流程）` |
+| 按住真热键说真话（热键 ≤100ms 球变、松手 ≤2s 出字、说「打开记事本」≤5s 出窗 ×10） | 要真人发声、真麦克风、真模型 Key |
+| 打字窗说 3 句 ≤2s 上屏、回车发出 3/3 | 要真人说话 |
+| 音量条读数与丢话提示观感 | 要真人说话（日志侧 C5 可代跑） |
+| 5 种手势真机各 5 次（落点/手感/拖动快慢） | `--execute` 真动鼠标，要真人在旁 |
+| 执行中动键鼠 100ms 停手、指针归还、不卡键 | 同上 |
+| 未接动作真机 refused（小球提示「还没接上」） | 真执行要 --execute + 真模型 |
+| 标注层画/擦 5/5、点击穿透、截屏无标注、空闲 60s CPU | 要真模型发 annotate + 肉眼 |
+| 偏好「以后都用简体」3 句生效、2000 字裁剪实效 | 要真模型多轮 |
+| 100 次任务内存/线程回基线 | 要真模型连跑 |
+| 三家真服务切换与超时/400 真网行为（F1/F4） | 要真 Key、真网络、花钱授权 |
+| 30 分钟 daemon 全链路观感（小球/托盘/不闪） | 要真人看 |
 
-## 4. 报告格式（`AI代测报告.md`）
+## 报告格式（`AI代测报告.md`）
 
 ```markdown
-# HandEye AI 代测报告
-- 机器：Windows 版本 / 架构 / 是否交互桌面（是/否）
-- 仓库提交：<git rev-parse --short HEAD>
+# HandEye AI 代测报告（v2）
+- 机器：Windows 版本 / 架构 / 是否交互桌面
+- 仓库提交：<git rev-parse --short HEAD>（应 ≥ ca51163）
 - 时间：YYYY-MM-DD HH:MM
-- 环境自检：passed=? failed=?
-- 构建：cargo build --release 退出码=? size_mb=?
+- 构建：release 退出码=? size_mb=?（A3 ≤1.0MB？）
 
-| 编号 | 项目 | 结论 | 实际证据（命令输出关键行 / 文件路径） |
+| 编号 | 项目 | 结论 | 实际证据 |
 |---|---|---|---|
-| D1 | 环境自检 | PASS / FAIL / BLOCKED | ... |
-| D2 | handeye check | PASS | `CHECK ok=6 fail=0 secret_hits=0` |
-...
+| A1 | 环境自检 | PASS/FAIL/BLOCKED | ... |
+| B1..B13 | 自检命令 | ... | ... |
+| C1..C7 | daemon | ... | ... |
+| D1..D2 | 29 动作 dry-run/单测 | ... | ... |
+| F1..F4 | 模型链 | ... | ... |
+| G1..G3 | 崩溃/脱敏 | ... | ... |
+| H1..H3 | 回归/稳定 | ... | ... |
+
+## 待用户本人测（U 清单）
+- ...
 
 ## 未做/做不了的
-- ...
+- ...（写清缺什么）
 ```
 
-结论只写 `PASS` / `FAIL` / `BLOCKED` 三种；`FAIL` 必须附上原始输出与复现命令；`BLOCKED` 必须写缺什么（缺 Key/缺交互桌面/未接入/要真人）。
+结论只写 `PASS` / `FAIL` / `BLOCKED`；`FAIL` 必须附原始输出与复现命令；`BLOCKED` 写明缺什么（缺 Key / 缺交互桌面 / 要真人 / 要 `--execute`）。
