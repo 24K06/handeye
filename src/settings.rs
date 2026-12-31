@@ -30,6 +30,9 @@ listen = \"hold\"
 base = \"https://api.openai.com/v1\"
 model = \"whisper-1\"
 api_key_env = \"HANDEYE_STT_API_KEY\"
+
+[screen]
+fps = 30
 ";
 
 pub const GUIDE_TEXT: &str = "\
@@ -56,6 +59,8 @@ pub struct Settings {
     pub stt_base: String,
     pub stt_model: String,
     pub stt_api_key_env: String,
+    /// 连续抓屏帧率（[screen] fps，1–60，默认 30）。
+    pub fps: u32,
 }
 
 impl Default for Settings {
@@ -71,6 +76,7 @@ impl Default for Settings {
             stt_base: crate::transcriber::DEFAULT_STT_BASE.to_string(),
             stt_model: crate::transcriber::DEFAULT_STT_MODEL.to_string(),
             stt_api_key_env: crate::transcriber::DEFAULT_STT_KEY_ENV.to_string(),
+            fps: crate::watch::DEFAULT_FPS,
         }
     }
 }
@@ -111,7 +117,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             });
         }
     };
-    let known_sections = ["budget", "model", "voice", "stt"];
+    let known_sections = ["budget", "model", "voice", "stt", "screen"];
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
         let l = raw.trim();
@@ -198,6 +204,10 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
                     s.stt_api_key_env = unq.to_string();
                 }
             }
+            ("screen", "fps") => match unq.parse::<u32>() {
+                Ok(n) if (1..=60).contains(&n) => s.fps = n,
+                _ => note_issue(lineno, "screen", k, "取值范围为 1–60", &mut issue),
+            },
             _ => note_issue(lineno, &section, k, "未知配置项", &mut issue),
         }
     }
@@ -316,6 +326,21 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn screen_fps_is_validated_1_to_60() {
+        let (s, issue) = parse_settings("[screen]\nfps = 45\n");
+        assert_eq!(s.fps, 45);
+        assert!(issue.is_none());
+        let (s, issue) = parse_settings("[screen]\nfps = 61\n");
+        assert_eq!(s.fps, crate::watch::DEFAULT_FPS, "越界回落默认 30");
+        let issue = issue.expect("issue expected");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("screen", "fps"));
+        assert!(issue.hint().contains("1–60"));
+        let (s, issue) = parse_settings("[screen]\nfps = 0\n");
+        assert_eq!(s.fps, crate::watch::DEFAULT_FPS);
+        assert!(issue.is_some());
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("handeye_settings_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -419,8 +444,8 @@ pub fn apply_settings_json(root: &Path, j: &crate::wire::Json) -> String {
     };
     let (old, _) = load_settings_checked(root);
     let text = format!(
-        "# HandEye settings（可改，重启生效）\n[budget]\nmax_steps = {}\nmax_ms = {}\n\n[model]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n\n[voice]\nhotkey = \"{}\"\nlisten = \"{}\"\n\n[stt]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n",
-        max_steps, max_ms, base, model, api_key_env, old.hotkey, old.listen, old.stt_base, old.stt_model, old.stt_api_key_env
+        "# HandEye settings（可改，重启生效）\n[budget]\nmax_steps = {}\nmax_ms = {}\n\n[model]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n\n[voice]\nhotkey = \"{}\"\nlisten = \"{}\"\n\n[stt]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n\n[screen]\nfps = {}\n",
+        max_steps, max_ms, base, model, api_key_env, old.hotkey, old.listen, old.stt_base, old.stt_model, old.stt_api_key_env, old.fps
     );
     let path = root.join("settings.toml");
     if let Ok(old) = fs::read_to_string(&path) {

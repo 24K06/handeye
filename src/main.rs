@@ -22,6 +22,7 @@ mod transcriber;
 mod uia;
 mod update;
 mod usage;
+mod watch;
 mod wire;
 
 use agent::{Agent, AgentEvent, Budget, StepOutcome, StepRunner};
@@ -1048,6 +1049,66 @@ fn cmd_idle(root: &Path, args: &[String]) -> i32 {
     0
 }
 
+/// `handeye watch [--idle N] [--seconds N] [--fps N]`：连续抓屏自测（不碰鼠标键盘、不联网）。
+/// 先不活跃 idle 秒（应 0 抓帧），再活跃 seconds 秒，打印帧率与跳过计数，供验收读数。
+fn cmd_watch(root: &Path, args: &[String]) -> i32 {
+    let mut idle = 3u64;
+    let mut seconds = 10u64;
+    let mut fps = settings::load_settings(root).fps;
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).and_then(|s| s.parse::<u64>().ok());
+        match args[i].as_str() {
+            "--idle" => {
+                if let Some(n) = v {
+                    idle = n;
+                }
+                i += 2;
+            }
+            "--seconds" => {
+                if let Some(n) = v {
+                    seconds = n;
+                }
+                i += 2;
+            }
+            "--fps" => {
+                if let Some(n) = v {
+                    fps = n as u32;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let logger = logging::Logger::init(root).ok();
+    let view = std::sync::Arc::new(watch::View::new(watch::list_displays()));
+    let sink = std::sync::Arc::new(watch::LatestSink::new());
+    let mut handle = watch::spawn(view.clone(), fps, sink.clone());
+    std::thread::sleep(std::time::Duration::from_secs(idle));
+    let idle_frames = handle.stats().frames;
+    let t0 = std::time::Instant::now();
+    handle.set_active(true);
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    let st = handle.stats();
+    let elapsed = t0.elapsed().as_secs_f64();
+    handle.set_active(false);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let after = handle.stats().frames;
+    handle.stop();
+    let rate = if elapsed > 0.0 { st.frames as f64 / elapsed } else { 0.0 };
+    let line = format!(
+        "WATCH idle_s={} idle_frames={} active_s={} fps_target={} frames={} rate={:.1} dxgi={} gdi={} pointer_skipped={} unchanged={} lost={} switches={} fallbacks={} after_stop_frames={}",
+        idle, idle_frames, seconds, fps, st.frames, rate, st.dxgi_frames, st.gdi_frames,
+        st.pointer_skipped, st.unchanged, st.lost, st.switches, st.fallbacks, after
+    );
+    println!("{}", line);
+    if let Some(l) = &logger {
+        let _ = l.log(logging::Channel::System, &line);
+    }
+    let _ = view;
+    0
+}
+
 fn cmd_mic() -> i32 {
     let n = mic::device_count();
     match mic::probe(1000) {
@@ -1147,6 +1208,7 @@ fn main() {
         "idle" => std::process::exit(cmd_idle(&root, &args[2..])),
         "usage" => std::process::exit(cmd_usage(&root, &args[2..])),
         "update" => std::process::exit(cmd_update(&root, &args[2..])),
+        "watch" => std::process::exit(cmd_watch(&root, &args[2..])),
         _ => {}
     }
     report_settings_issue(&root);

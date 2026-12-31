@@ -271,7 +271,7 @@ impl CaptureBackend for GdiBackend {
 /// dropped before it returns, so no GPU device stays resident while idle.
 pub struct DxgiBackend;
 
-fn rotate_upright(raw: Vec<u8>, w: u32, h: u32, rotation: DXGI_MODE_ROTATION) -> (Vec<u8>, u32, u32) {
+pub(crate) fn rotate_upright(raw: Vec<u8>, w: u32, h: u32, rotation: DXGI_MODE_ROTATION) -> (Vec<u8>, u32, u32) {
     if rotation == DXGI_MODE_ROTATION_IDENTITY
         || (rotation != DXGI_MODE_ROTATION_ROTATE90
             && rotation != DXGI_MODE_ROTATION_ROTATE180

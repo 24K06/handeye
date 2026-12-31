@@ -16,3 +16,6 @@ listen = "hold"
 base = "https://api.openai.com/v1"
 model = "whisper-1"
 api_key_env = "HANDEYE_STT_API_KEY"
+
+[screen]
+fps = 30
