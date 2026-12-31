@@ -980,13 +980,40 @@ mod tests {
 
     #[test]
     fn tool_call_arguments_are_flushed_on_finish() {
+        fn choice_chunk(delta: Json, finish: Option<&str>) -> String {
+            let mut choice: Vec<(String, Json)> = vec![("delta".to_string(), delta)];
+            if let Some(f) = finish {
+                choice.push(("finish_reason".to_string(), Json::Str(f.to_string())));
+            }
+            let root = Json::Obj(vec![(
+                "choices".to_string(),
+                Json::Arr(vec![Json::Obj(choice)]),
+            )]);
+            format!("data: {}\n\n", root.render())
+        }
+        let tc = |args: &str| -> Json {
+            Json::Obj(vec![
+                ("index".to_string(), Json::Num(0.0)),
+                (
+                    "function".to_string(),
+                    Json::Obj(vec![(
+                        "arguments".to_string(),
+                        Json::Str(args.to_string()),
+                    )]),
+                ),
+            ])
+        };
         let mut st = StreamState::new();
-        let _ = st.push_chunk(
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"kind\\\":\\\"click\\\",\"}}]}}]}\n\n",
-        );
-        let steps = st.push_chunk(
-            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"target\\\":{\\\"name\\\":\\\"OK\\\"}}}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
-        );
+        let delta = |a: &str| {
+            Json::Obj(vec![(
+                "tool_calls".to_string(),
+                Json::Arr(vec![tc(a)]),
+            )])
+        };
+        let c1 = choice_chunk(delta("{\"kind\":\"click\","), None);
+        let _ = st.push_chunk(&c1);
+        let c2 = choice_chunk(delta("\"target\":{\"name\":\"OK\"}}"), Some("tool_calls"));
+        let steps = st.push_chunk(&c2);
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].kind, ActionKind::Click);
         assert_eq!(steps[0].target.name.as_deref(), Some("OK"));

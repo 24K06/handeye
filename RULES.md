@@ -6,6 +6,7 @@
 1. 连上看板 MCP 读全第一屏：`list_projects` → `read_status` → `read_agents` → `read_rules` → `read_decisions` → `read_handover` → `read_runs` → `read_src_changes` → `read_board`/`read_item` → `read_project_location` → `read_handover_readiness`。
 2. 源码位置未填先向用户拿真实仓库地址、`set_project_location` 补上，**绝不猜仓库地址**。
 3. 改动前带时间戳备份；改代码前先讲方案，用户点头再动手。
+   3.1 **先读参考项目再写我们的**：写任何功能模块前，先读透主要参考项目 **SayHand**（只学做法，不 fork、不复用其代码）的对应模块，再写我们的；没读透不写。
 4. 把红线关键几条极简复述给用户确认；没读、没复述 = 没接手。
 
 ## 开工后（缺一项不算完）

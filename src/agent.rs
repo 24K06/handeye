@@ -444,10 +444,7 @@ impl Agent {
             let ev = if self.active() && self.started.is_some() {
                 let rem = self.remaining_ms().max(1);
                 match rx.recv_timeout(Duration::from_millis(rem)) {
-                    Ok(e) => {
-                        self.stats.wakeups += 1;
-                        e
-                    }
+                    Ok(e) => e,
                     Err(RecvTimeoutError::Timeout) => {
                         self.stats.timeouts += 1;
                         self.check_deadline();
@@ -457,16 +454,14 @@ impl Agent {
                 }
             } else {
                 match rx.recv() {
-                    Ok(e) => {
-                        self.stats.wakeups += 1;
-                        e
-                    }
+                    Ok(e) => e,
                     Err(_) => break,
                 }
             };
             if matches!(ev, AgentEvent::Quit) {
                 break;
             }
+            self.stats.wakeups += 1;
             self.handle(ev);
         }
     }
