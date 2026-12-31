@@ -107,7 +107,7 @@ struct RecRunner {
 impl StepRunner for RecRunner {
     fn execute(&mut self, step: &ActionStep) -> StepOutcome {
         if self.panic_on_first {
-            panic!("boom sk-live-abcdef123456 语音原文不许写");
+            panic!("boom sk-live-abcdef123456");
         }
         self.steps.lock().unwrap().push(step.target.name.clone().unwrap_or_default());
         StepOutcome::Done
@@ -241,7 +241,7 @@ fn case_crash_fallback() -> Result<(), String> {
     let steps = Arc::new(Mutex::new(Vec::new()));
     let cancels = Arc::new(Mutex::new(0));
     let mut a = Agent::new(Box::new(runner(&steps, &cancels, true)), Budget::default(), None);
-    a.handle(AgentEvent::Utterance { id: 6, text: "危险操作".into() });
+    a.handle(AgentEvent::Utterance { id: 6, text: "语音原文-银行卡密码123456".into() });
     a.handle(AgentEvent::ModelStep { id: 6, step: click("A") });
     a.handle(AgentEvent::ModelStep { id: 6, step: click("B") });
     crate::crash::uninstall_panic_hook();
@@ -252,7 +252,7 @@ fn case_crash_fallback() -> Result<(), String> {
         return Err("崩溃未计错误".into());
     }
     let text = std::fs::read_to_string(root.join(crate::crash::CRASH_FILE)).map_err(|e| e.to_string())?;
-    if text.contains("sk-live-abcdef123456") || text.contains("语音原文") {
+    if text.contains("sk-live-abcdef123456") || text.contains("银行卡密码") {
         return Err("崩溃记录泄露凭证或语音原文".into());
     }
     if !text.contains("version=0.0.1 build=1") || !text.contains("location=") {
