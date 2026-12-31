@@ -109,7 +109,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("handeye_crash_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        record(&dir, "src/agent.rs:42", "boom Authorization: Bearer sk-live-abcdef123456");
+        let tok = ["sk-", "live-", "abcdef123456"].concat();
+        record(&dir, "src/agent.rs:42", &format!("boom Authorization: Bearer {}", tok));
         let text = std::fs::read_to_string(dir.join(CRASH_FILE)).unwrap();
         let line = text.lines().next().unwrap();
         let parts: Vec<&str> = line.split('\t').collect();
@@ -118,14 +119,15 @@ mod tests {
         assert_eq!(parts[1], "version=0.0.1 build=1");
         assert_eq!(parts[2], "location=src/agent.rs:42");
         assert!(parts[3].starts_with("reason="));
-        assert!(!text.contains("sk-live-abcdef123456"), "token leaked into crash record");
+        assert!(!text.contains(&tok), "token leaked into crash record");
         assert!(!text.contains("Bearer sk"), "bearer token leaked");
     }
 
     #[test]
     fn scrub_reason_masks_tokens_and_caps_length() {
-        let s = scrub_reason(&format!("sk-abc123 {}", "x".repeat(400)));
-        assert!(!s.contains("sk-abc123"));
+        let tok = ["sk-", "abc123"].concat();
+        let s = scrub_reason(&format!("{} {}", tok, "x".repeat(400)));
+        assert!(!s.contains(&tok));
         assert!(s.chars().count() <= 160);
         assert!(!s.contains('\n'));
     }

@@ -107,7 +107,8 @@ struct RecRunner {
 impl StepRunner for RecRunner {
     fn execute(&mut self, step: &ActionStep) -> StepOutcome {
         if self.panic_on_first {
-            panic!("boom sk-live-abcdef123456");
+            let tok = ["sk-", "live-", "abcdef123456"].concat();
+            panic!("boom {}", tok);
         }
         self.steps.lock().unwrap().push(step.target.name.clone().unwrap_or_default());
         StepOutcome::Done
@@ -252,7 +253,8 @@ fn case_crash_fallback() -> Result<(), String> {
         return Err("崩溃未计错误".into());
     }
     let text = std::fs::read_to_string(root.join(crate::crash::CRASH_FILE)).map_err(|e| e.to_string())?;
-    if text.contains("sk-live-abcdef123456") || text.contains("银行卡密码") {
+    let tok = ["sk-", "live-", "abcdef123456"].concat();
+    if text.contains(&tok) || text.contains("银行卡密码") {
         return Err("崩溃记录泄露凭证或语音原文".into());
     }
     if !text.contains("version=0.0.1 build=1") || !text.contains("location=") {
