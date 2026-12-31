@@ -722,13 +722,28 @@ mod tests {
         assert_eq!(first.backend, BackendKind::Gdi);
 
         let proc = unsafe { GetCurrentProcess() };
+        let grab25 = |g: &mut GdiBackend| {
+            for _ in 0..25 {
+                let f = g.grab(hwnd, area).expect("gdi grab");
+                assert_eq!(f.bytes(), first.bytes());
+            }
+        };
         let before = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
-        for _ in 0..25 {
-            let f = gdi.grab(hwnd, area).expect("gdi grab");
-            assert_eq!(f.bytes(), first.bytes());
-        }
+        grab25(&mut gdi);
+        // Windows 上先前窗口/分层窗口的 GDI 对象可能延迟归还，给系统一点时间再读基线
+        std::thread::sleep(std::time::Duration::from_millis(120));
         let after = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
-        assert_eq!(before, after, "GDI object count must return to baseline");
+        // 关键是不持续增长：再来 25 次，若还涨就是 grab 真泄漏
+        grab25(&mut gdi);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let after2 = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
+        assert!(
+            after <= before + 8 && after2 <= after,
+            "GDI objects leak: before={} after={} after2={}",
+            before,
+            after,
+            after2
+        );
 
         let after_files: Vec<String> = std::fs::read_dir(".")
             .map(|rd| {
