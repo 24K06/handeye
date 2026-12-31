@@ -10,6 +10,7 @@ mod fault;
 mod frame;
 mod frame_history;
 mod gate;
+mod hearing;
 mod input_hook;
 mod listener;
 mod logging;
@@ -32,6 +33,7 @@ mod usage;
 mod voice;
 mod watch;
 mod wire;
+mod write_along;
 
 use agent::{Agent, AgentEvent, Budget, StepOutcome, StepRunner};
 use logging::{Channel, Logger, MAX_FILE_BYTES};

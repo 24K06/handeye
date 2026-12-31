@@ -31,6 +31,7 @@ wake = \"小助手\"
 base = \"https://api.openai.com/v1\"
 model = \"whisper-1\"
 api_key_env = \"HANDEYE_STT_API_KEY\"
+way = \"auto\"
 
 [screen]
 fps = 30
@@ -66,6 +67,8 @@ pub struct Settings {
     pub stt_base: String,
     pub stt_model: String,
     pub stt_api_key_env: String,
+    /// 听写服务怎么收声音（[stt] way：auto 或 form / message / asked / line / ali_line / qwen_native）。
+    pub stt_way: String,
     /// 连续抓屏帧率（[screen] fps，1–60，默认 30）。
     pub fps: u32,
     /// 发图档位（[image] quality：original / standard / low，默认 standard）。
@@ -88,6 +91,7 @@ impl Default for Settings {
             stt_base: crate::transcriber::DEFAULT_STT_BASE.to_string(),
             stt_model: crate::transcriber::DEFAULT_STT_MODEL.to_string(),
             stt_api_key_env: crate::transcriber::DEFAULT_STT_KEY_ENV.to_string(),
+            stt_way: "auto".to_string(),
             fps: crate::watch::DEFAULT_FPS,
             image_quality: crate::crops::ImageQuality::Standard,
             image_long_side: crate::crops::SIDE_LIMIT,
@@ -219,6 +223,13 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
                     note_issue(lineno, "stt", k, "只能是环境变量名（字母数字下划线）", &mut issue);
                 } else {
                     s.stt_api_key_env = unq.to_string();
+                }
+            }
+            ("stt", "way") => {
+                if unq == "auto" || crate::hearing::Way::from_key(unq).is_some() {
+                    s.stt_way = unq.to_string();
+                } else {
+                    note_issue(lineno, "stt", k, "只能是 auto / form / message / asked / line / ali_line / qwen_native", &mut issue);
                 }
             }
             ("screen", "fps") => match unq.parse::<u32>() {
@@ -366,6 +377,20 @@ mod tests {
         let (s, issue) = parse_settings("[image]\nquality = \"original\"\n");
         assert!(issue.is_none());
         assert_eq!(s.image_quality, crate::crops::ImageQuality::Original);
+    }
+
+    #[test]
+    fn stt_way_is_parsed_and_validated() {
+        let (s, issue) = parse_settings("[stt]\nway = \"line\"\n");
+        assert!(issue.is_none(), "{:?}", issue);
+        assert_eq!(s.stt_way, "line");
+        let (s, issue) = parse_settings("[stt]\nway = \"nope\"\n");
+        let issue = issue.expect("way 非法要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("stt", "way"));
+        assert_eq!(s.stt_way, "auto");
+        let (s, issue) = parse_settings("[stt]\nway = \"auto\"\n");
+        assert!(issue.is_none());
+        assert_eq!(s.stt_way, "auto");
     }
 
     #[test]
