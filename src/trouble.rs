@@ -21,6 +21,8 @@ pub enum Trouble {
     Update,
     Parse,
     Timeout,
+    /// T-040：动作路由暂不支持（还没接上的动作 / 认不出的写法），返回 refused 时的人话。
+    Unsupported,
     Other,
 }
 
@@ -97,6 +99,9 @@ impl Trouble {
         if has(&["麦克风", "mic", "audio", "声音设备", "录音", "音频", "wasapi"]) {
             return Trouble::Audio;
         }
+        if has(&["还没接上", "暂不支持", "unsupported", "not_supported"]) {
+            return Trouble::Unsupported;
+        }
         if has(&["超时", "timed out", "timeout", "deadline"]) {
             return Trouble::Timeout;
         }
@@ -124,6 +129,7 @@ impl Trouble {
             Trouble::Update => "更新没成功 现在还是原来的版本",
             Trouble::Parse => "收到看不懂的内容 这一步没做成",
             Trouble::Timeout => "等了太久没有回应",
+            Trouble::Unsupported => "这个动作还没接上 暂时做不了",
             Trouble::Other => "这一步没做成",
         }
     }
@@ -141,6 +147,7 @@ impl Trouble {
             Trouble::Update => Do::CheckUpdate,
             Trouble::Parse => Do::Retry,
             Trouble::Timeout => Do::Retry,
+            Trouble::Unsupported => Do::OpenLog,
             Trouble::Other => Do::OpenLog,
         }
     }
@@ -182,6 +189,7 @@ pub fn kind_name(t: Trouble) -> &'static str {
         Trouble::Update => "update",
         Trouble::Parse => "parse",
         Trouble::Timeout => "timeout",
+        Trouble::Unsupported => "unsupported",
         Trouble::Other => "other",
     }
 }

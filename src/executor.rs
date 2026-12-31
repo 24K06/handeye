@@ -109,6 +109,8 @@ pub enum Route {
     KeyCombo,
     /// Drag / scroll / double-click / right-click / long-press (T-033).
     Gesture,
+    /// T-040: pointer moved to a point without clicking.
+    Move,
     None,
 }
 
@@ -122,6 +124,7 @@ impl Route {
             Route::KeyType => "key_type",
             Route::KeyCombo => "key_combo",
             Route::Gesture => "gesture",
+            Route::Move => "move",
             Route::None => "none",
         }
     }
@@ -1692,6 +1695,107 @@ impl Executor {
             typed: 0,
         }
     }
+
+    // ---- T-040: routed entries (the other 29-action families besides gestures) ----
+
+    /// Move the pointer to `at` without clicking; the loan is given back right away.
+    pub fn move_to(&mut self, at: Point, feed: &mut dyn InputFeed) -> ExecOutcome {
+        if let Some(int) = self.absorb(feed) {
+            return self.interrupt_outcome(int, 0, 0);
+        }
+        let dev_cursor = self.device.cursor();
+        self.lease
+            .begin(|| dev_cursor, Duration::from_millis(self.cfg.lease_max_ms), Instant::now());
+        self.move_virtual_to(at);
+        let ok = self.device.set_cursor(at);
+        self.release_pointer();
+        if ok {
+            ExecOutcome::Done {
+                route: Route::Move,
+                steps: 1,
+                typed: 0,
+            }
+        } else {
+            ExecOutcome::Aborted {
+                reason: AbortReason::PointerMoveFailed,
+                fresh: None,
+            }
+        }
+    }
+
+    /// Hold keys down (stay down until `key_release`); on failure anything already pressed goes up.
+    pub fn key_hold(&mut self, keys: &[u16]) -> ExecOutcome {
+        if keys.is_empty() {
+            return ExecOutcome::Aborted {
+                reason: AbortReason::RouteUnsupported,
+                fresh: None,
+            };
+        }
+        let mut pressed = 0u32;
+        for &vk in keys {
+            if self.device.key_down(vk) {
+                self.lease.hold_key(vk);
+                pressed += 1;
+            } else {
+                self.stop_now();
+                return ExecOutcome::Aborted {
+                    reason: AbortReason::ActionFailed("key_down_failed".to_string()),
+                    fresh: None,
+                };
+            }
+        }
+        ExecOutcome::Done {
+            route: Route::KeyCombo,
+            steps: pressed,
+            typed: 0,
+        }
+    }
+
+    /// Let go of every held key and give the borrowed pointer back to the user.
+    pub fn key_release(&mut self) -> ExecOutcome {
+        let n = self.stop_now();
+        ExecOutcome::Done {
+            route: Route::KeyCombo,
+            steps: n as u32,
+            typed: 0,
+        }
+    }
+
+    /// Safety check before a routed pointer gesture (same rules as T-033):
+    /// elevated target refused, window switched / display changed / occluded refused.
+    pub fn gesture_precheck(
+        &mut self,
+        base: &Snapshot,
+        fresh: &Snapshot,
+        occluders: &[[i32; 4]],
+        rect: [i32; 4],
+        expected_hwnd: isize,
+        source: &mut dyn PreCheckSource,
+    ) -> Result<(), AbortReason> {
+        if source.admin_blocked(expected_hwnd) {
+            return Err(AbortReason::OutOfReach);
+        }
+        if fresh.stale {
+            return Err(AbortReason::StaleSnapshot);
+        }
+        let fg = fresh
+            .window
+            .as_ref()
+            .map(|w| w.hwnd)
+            .ok_or(AbortReason::ForegroundChanged)?;
+        if fg != expected_hwnd {
+            return Err(AbortReason::ForegroundChanged);
+        }
+        if let (Some(b), Some(f)) = (Self::base_geom(base), fresh.frame.as_ref()) {
+            if frame_geom(f) != b {
+                return Err(AbortReason::DisplayChanged);
+            }
+        }
+        if occluders.iter().any(|o| rects_overlap(rect, *o)) {
+            return Err(AbortReason::Obstructed);
+        }
+        Ok(())
+    }
 }
 
 /// A pointer gesture handled by `Executor::gesture` (timings live in `gesture.rs`).
@@ -2872,6 +2976,66 @@ mod tests {
 
         assert_eq!(count, 9);
         assert_eq!(ok, 9, "3 + 3 + 3 cases refused with a plain reason 9/9");
+    }
+
+    #[test]
+    fn gesture_route_precheck_refuses_elevated_3_and_switched_display_occluded_9_of_9() {
+        let base = base_snapshot(1);
+        let rect = [120, 100, 180, 140];
+        let mut ok = 0;
+
+        // 1) 提权目标 3/3：拒发，不动指针不按键
+        for i in 0..3u64 {
+            let fresh = base_snapshot(200 + i);
+            let hwnd = fresh.window.as_ref().unwrap().hwnd;
+            let mut source = ScriptedSource::new(Vec::new()).with_admin(vec![hwnd]);
+            let Rig { mut exec, log, ilog, lease, _tx } = rig(fast_cfg(), HOME);
+            let r = exec.gesture_precheck(&base, &fresh, &[], rect, hwnd, &mut source);
+            assert_eq!(r, Err(AbortReason::OutOfReach), "elevated {}", i);
+            assert!(log.lock().unwrap().presses.is_empty() && log.lock().unwrap().clicks.is_empty());
+            assert!(ilog.lock().unwrap().invoked.is_empty());
+            assert!(lease.home().is_none());
+            ok += 1;
+        }
+
+        // 2) 换前台窗口 3 例
+        for i in 0..3isize {
+            let mut fresh = base_snapshot(300 + i as u64);
+            fresh.window = Some(mk_window(0x4000 + i));
+            let mut source = ScriptedSource::new(Vec::new());
+            let Rig { mut exec, .. } = rig(fast_cfg(), HOME);
+            let r = exec.gesture_precheck(&base, &fresh, &[], rect, HWND_A, &mut source);
+            assert_eq!(r, Err(AbortReason::ForegroundChanged), "window {}", i);
+            assert!(source.fresh_calls == 0);
+            ok += 1;
+        }
+
+        // 3) 换屏 3 例（原点变了）
+        for (i, (ox, oy)) in [(1920, 0), (0, -1080), (-1280, 0)].iter().enumerate() {
+            let mut fresh = base_snapshot(400 + i as u64);
+            {
+                let f = fresh.frame.as_mut().unwrap();
+                f.origin_x = *ox;
+                f.origin_y = *oy;
+            }
+            let mut source = ScriptedSource::new(Vec::new());
+            let Rig { mut exec, .. } = rig(fast_cfg(), HOME);
+            let r = exec.gesture_precheck(&base, &fresh, &[], rect, HWND_A, &mut source);
+            assert_eq!(r, Err(AbortReason::DisplayChanged), "display {}", i);
+            ok += 1;
+        }
+
+        // 4) 被遮挡 3 例
+        for occ in [[120, 110, 160, 130], [100, 100, 120, 110], [190, 130, 210, 150]] {
+            let fresh = base_snapshot(500);
+            let mut source = ScriptedSource::new(Vec::new());
+            let Rig { mut exec, .. } = rig(fast_cfg(), HOME);
+            let r = exec.gesture_precheck(&base, &fresh, &[occ], rect, HWND_A, &mut source);
+            assert_eq!(r, Err(AbortReason::Obstructed), "occluder {:?}", occ);
+            ok += 1;
+        }
+
+        assert_eq!(ok, 12, "提权 3/3 + 换窗/换屏/遮挡 9/9 拒做");
     }
 
     #[test]

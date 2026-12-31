@@ -42,6 +42,7 @@ mod proxy;
 mod privacy;
 mod push_to_talk;
 mod replay;
+mod route;
 mod services;
 mod settings;
 mod settings_window;
@@ -530,6 +531,10 @@ impl StepRunner for LiveRunner {
             }
             return StepOutcome::Done;
         }
+        // T-040：29 个动作里除旧 8 个 UIA 以外的，走路由表（手势 → Executor::gesture；不支持 → refused）
+        if let Some(act) = step.act.clone() {
+            return self.execute_act(&act);
+        }
         let req = gate::ActionRequest::new(step.kind, step.target.clone());
         let snap = self.senser.collect();
         let expected_hwnd = snap.window.as_ref().map(|w| w.hwnd).unwrap_or(0);
@@ -592,6 +597,230 @@ impl StepRunner for LiveRunner {
             }
             _other => StepOutcome::Skipped,
         }
+    }
+}
+
+impl LiveRunner {
+    /// 打完一行执行结果：控制台 `EXEC ...`，日志 `exec ...`（中性、带动作名与去路）。
+    fn note_exec(&self, act: &action::Act, route_name: &str, out: &executor::ExecOutcome) {
+        println!(
+            "EXEC {} route={} kind={}",
+            out.summary(),
+            route_name,
+            act.kind()
+        );
+        if let Some(l) = &self.log {
+            let _ = l.log(
+                Channel::Operation,
+                &format!(
+                    "exec {} route={} kind={}",
+                    out.summary(),
+                    route_name,
+                    act.kind()
+                ),
+            );
+        }
+    }
+
+    fn map_out(out: executor::ExecOutcome) -> StepOutcome {
+        match out {
+            executor::ExecOutcome::Done { .. } => StepOutcome::Done,
+            executor::ExecOutcome::Aborted { reason, .. } => {
+                StepOutcome::Aborted(reason.code().to_string())
+            }
+            executor::ExecOutcome::NotExecuted { .. } => {
+                StepOutcome::NotExecuted("not_executed".to_string())
+            }
+            _other => StepOutcome::Skipped,
+        }
+    }
+
+    /// 路由失败（或参数不行）：写 `step kind=… route=refused reason=…`，返回 refused 让人话上小球。
+    fn refuse_act(&mut self, act: &action::Act, reason: &str, detail: &str) -> StepOutcome {
+        let said = trouble::explain(detail);
+        let line = format!(
+            "step kind={} route=refused reason={}",
+            act.kind(),
+            reason
+        );
+        println!("REFUSED {} words={}", line, said.words);
+        if let Some(l) = &self.log {
+            let _ = l.log(Channel::Operation, &line);
+            let _ = l.log(
+                Channel::System,
+                &format!("route refused kind={} detail={}", act.kind(), detail),
+            );
+        }
+        StepOutcome::NotExecuted(format!("refused|{}|{}", reason, said.words))
+    }
+
+    /// T-040：29 个动作的路由出口。旧 8 个 UIA 动作原样回确定性优先路径；手势进 `Executor::gesture`；
+    /// 其余按路由表做或 refused（绝不静默丢）。
+    fn execute_act(&mut self, act: &action::Act) -> StepOutcome {
+        use route::Routed;
+        let routed = route::route(act);
+        let route_name = routed.name();
+        match routed {
+            Routed::Uia { kind, target, text } => {
+                // 旧 8 个 UIA 动作：确定性优先路径一字不改
+                self.execute(&ActionStep::new(kind, target, text))
+            }
+            Routed::Gesture(g) => self.execute_gesture(&g, act),
+            Routed::Move { x, y } => {
+                let out = self.exec.move_to((x, y), &mut self.feed);
+                self.note_exec(act, route_name, &out);
+                Self::map_out(out)
+            }
+            Routed::Hotkey { keys } => match keys::Combo::parse(&keys) {
+                Some(c) => {
+                    let out = self.exec.key_combo(&c.keys, &mut self.feed);
+                    self.note_exec(act, route_name, &out);
+                    Self::map_out(out)
+                }
+                None => self.refuse_act(act, "bad_keys", &format!("这串组合键认不出来：{}", keys)),
+            },
+            Routed::Hold { keys } => match keys::Combo::parse(&keys) {
+                Some(c) => {
+                    let out = self.exec.key_hold(&c.keys);
+                    self.note_exec(act, route_name, &out);
+                    Self::map_out(out)
+                }
+                None => self.refuse_act(act, "bad_keys", &format!("这串按键认不出来：{}", keys)),
+            },
+            Routed::Release => {
+                let out = self.exec.key_release();
+                self.note_exec(act, route_name, &out);
+                Self::map_out(out)
+            }
+            Routed::OpenApp { name } => {
+                let ok = shell_open(&name);
+                println!("EXEC open_app ok={}", ok);
+                if let Some(l) = &self.log {
+                    let _ = l.log(Channel::Operation, &format!("exec open_app ok={}", ok));
+                }
+                if ok {
+                    StepOutcome::Done
+                } else {
+                    StepOutcome::Aborted("open_failed".to_string())
+                }
+            }
+            Routed::Pause { ms } => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    ms.min(route::PAUSE_MAX_MS),
+                ));
+                if let Some(l) = &self.log {
+                    let _ = l.log(Channel::Operation, &format!("pause ms={}", ms));
+                }
+                StepOutcome::Done
+            }
+            Routed::Done { text } => {
+                let n = text.as_ref().map(|t| t.chars().count()).unwrap_or(0);
+                println!("EXEC done text_len={}", n);
+                if let Some(l) = &self.log {
+                    let _ = l.log(Channel::Operation, &format!("exec done text_len={}", n));
+                }
+                StepOutcome::Done
+            }
+            Routed::Refused { reason, detail, .. } => self.refuse_act(act, reason, &detail),
+        }
+    }
+
+    /// T-040：指针手势。执行前先做 T-033 同一套安全核对（提权 / 换窗口 / 换屏 / 遮挡），
+    /// 过了才叫 `Executor::gesture`（落点与时间序列在 gesture.rs）。
+    fn execute_gesture(&mut self, g: &route::GestureKind, act: &action::Act) -> StepOutcome {
+        use route::GestureKind;
+        let boxed = |x: i32, y: i32| [x - 12, y - 12, x + 12, y + 12];
+        let rect: [i32; 4] = match *g {
+            GestureKind::DoubleClick { x, y }
+            | GestureKind::RightClick { x, y }
+            | GestureKind::Scroll { x, y, .. } => boxed(x, y),
+            GestureKind::Drag { from, to, .. } => [
+                from.0.min(to.0) - 12,
+                from.1.min(to.1) - 12,
+                from.0.max(to.0) + 12,
+                from.1.max(to.1) + 12,
+            ],
+            GestureKind::LongPress { at } => {
+                let (x, y) = at.unwrap_or_else(crate::input_hook::cursor_point);
+                boxed(x, y)
+            }
+        };
+        let snap = self.senser.collect();
+        let expected_hwnd = match snap.window.as_ref().map(|w| w.hwnd) {
+            Some(h) => h,
+            None => {
+                return StepOutcome::Aborted("foreground_changed".to_string());
+            }
+        };
+        let base = self.prior.clone().unwrap_or_else(|| snap.clone());
+        let occluders = snap
+            .window
+            .as_ref()
+            .map(|w| gate::obstructing_rects(w.hwnd))
+            .unwrap_or_default();
+        if let Err(reason) =
+            self.exec
+                .gesture_precheck(&base, &snap, &occluders, rect, expected_hwnd, &mut self.live)
+        {
+            println!(
+                "EXEC aborted reason={} route=gesture kind={}",
+                reason.code(),
+                act.kind()
+            );
+            if let Some(l) = &self.log {
+                let _ = l.log(
+                    Channel::Operation,
+                    &format!(
+                        "exec aborted reason={} route=gesture kind={}",
+                        reason.code(),
+                        act.kind()
+                    ),
+                );
+            }
+            return StepOutcome::Aborted(reason.code().to_string());
+        }
+        let eg = match *g {
+            GestureKind::DoubleClick { x, y } => executor::Gesture::DoubleClick { at: (x, y) },
+            GestureKind::RightClick { x, y } => executor::Gesture::RightClick { at: (x, y) },
+            GestureKind::Drag { from, to, slow } => executor::Gesture::Drag { from, to, slow },
+            GestureKind::Scroll {
+                x,
+                y,
+                down,
+                notches,
+            } => executor::Gesture::Scroll {
+                at: (x, y),
+                down,
+                notches,
+            },
+            GestureKind::LongPress { at } => executor::Gesture::LongPress {
+                at: at.unwrap_or_else(crate::input_hook::cursor_point),
+            },
+        };
+        let out = self.exec.gesture(&eg, &mut self.feed);
+        self.prior = Some(snap);
+        self.note_exec(act, "gesture", &out);
+        Self::map_out(out)
+    }
+}
+
+/// 按名字打开程序（open_app）：交给系统 ShellExecuteW；失败返回 false（由调用方记日志）。
+fn shell_open(name: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let h = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+        (h.0 as isize) > 32
     }
 }
 
@@ -1474,6 +1703,55 @@ mod cli_tests {
         assert_eq!(rc, 0);
         let log = fs::read_to_string(root.join("logs").join("system.log")).unwrap();
         assert_eq!(scan_text_for_credentials(&log), 0);
+    }
+
+    #[test]
+    fn routed_unsupported_action_logs_refused_and_never_touches_the_device() {
+        use crate::action::Act;
+        let root = tmp("route_refused");
+        let log = Logger::init(&root).ok();
+        let (dev, dlog) = executor::FakeDevice::new((600, 400));
+        let (inv, _ilog) = executor::FakeInvoker::new();
+        let lease = Arc::new(pointer_lease::Lease::new());
+        let (_tx_in, rx_in) = channel();
+        let mut runner = LiveRunner {
+            exec: executor::Executor::new(
+                executor::ExecConfig::default(),
+                Box::new(dev),
+                lease,
+                Box::new(inv),
+            ),
+            senser: Senser::new(SenseConfig::default()),
+            live: executor::LiveSource::new(SenseConfig::default()),
+            feed: input_hook::ChannelFeed::new(rx_in),
+            prior: None,
+            dry_run: false,
+            log,
+        };
+        let out = runner.execute_act(&Act::Reply {
+            text: "好了".to_string(),
+            finished: true,
+        });
+        match out {
+            StepOutcome::NotExecuted(code) => {
+                assert!(code.starts_with("refused|"), "{}", code);
+                assert!(code.contains(crate::route::REFUSED_WORDS), "{}", code);
+            }
+            other => panic!("expected refused, got {:?}", other),
+        }
+        {
+            let dl = dlog.lock().unwrap();
+            assert!(dl.clicks.is_empty(), "refused action clicked the device");
+            assert!(dl.key_downs.is_empty(), "refused action pressed keys");
+            assert_eq!(dl.cursor, (600, 400), "refused action moved the cursor");
+        }
+        let text = fs::read_to_string(root.join("logs").join("operation.log")).unwrap();
+        assert!(
+            text.contains("step kind=reply route=refused reason=not_wired"),
+            "{}",
+            text
+        );
+        assert!(text.contains("route refused kind=reply"), "{}", text);
     }
 
     #[test]

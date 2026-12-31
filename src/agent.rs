@@ -419,7 +419,7 @@ impl Agent {
             Channel::Operation,
             &format!(
                 "step kind={} outcome={} id={}{}",
-                step.kind.code(),
+                step.kind_label(),
                 outcome.code(),
                 self.current_id,
                 text_field

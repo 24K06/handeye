@@ -524,7 +524,19 @@ pub mod win {
         fn execute(&mut self, step: &ActionStep) -> StepOutcome {
             let label = step.one_line();
             self.ui.update(|m| m.on_step(&label));
-            self.inner.execute(step)
+            let out = self.inner.execute(step);
+            // T-040：路由 refused 时把一句人话同时给球（状态条）
+            if let StepOutcome::NotExecuted(code) = &out {
+                if let Some(rest) = code.strip_prefix("refused|") {
+                    let words = rest
+                        .splitn(2, '|')
+                        .nth(1)
+                        .unwrap_or(crate::route::REFUSED_WORDS)
+                        .to_string();
+                    self.ui.update(|m| m.on_notice(&words));
+                }
+            }
+            out
         }
         fn cancel(&mut self) {
             self.inner.cancel();

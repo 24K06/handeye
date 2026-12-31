@@ -318,11 +318,14 @@ fn utf8_len(b: u8) -> usize {
 // ---------- action steps ----------
 
 /// One model-proposed action. Mirrors `gate::ActionRequest` plus an optional text payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// T-040: `act` carries any of the 29 action kinds (`action::Act`); the old 8 UIA kinds stay
+/// `act: None` so the deterministic path is byte-for-byte the same as before.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActionStep {
     pub kind: ActionKind,
     pub target: TargetQuery,
     pub text: Option<String>,
+    pub act: Option<crate::action::Act>,
 }
 
 impl ActionStep {
@@ -331,11 +334,21 @@ impl ActionStep {
             kind,
             target,
             text,
+            act: None,
+        }
+    }
+
+    /// 日志 / 小球上用的动作名：29 个新动作报自己的名字（double_click / drag…），旧 8 个报 kind.code()。
+    pub fn kind_label(&self) -> &'static str {
+        match &self.act {
+            Some(a) => a.kind(),
+            None => self.kind.code(),
         }
     }
 
     pub fn high_risk(&self) -> bool {
         self.kind.is_high_risk()
+            || self.act.as_ref().map(|a| a.high_risk()).unwrap_or(false)
             || self
                 .target
                 .name
@@ -363,7 +376,35 @@ impl ActionStep {
             .get("kind")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing kind".to_string())?;
-        let kind = Self::kind_from_str(kind_s).ok_or_else(|| format!("unknown kind {}", kind_s))?;
+        // T-040: 29 个动作全集。旧 8 个 UIA 动作走原来的解析（act=None，路径不变）；
+        // 其余 21 个（手势 / 移动 / 按键 / 暂停 / 界面类…）交给 action::parse_step，不再静默丢。
+        let kind = match Self::kind_from_str(kind_s) {
+            Some(k) => k,
+            None => {
+                let act = crate::action::parse_step(j).map_err(|bad| bad.tell())?;
+                let (kind, target, text) = match &act {
+                    crate::action::Act::Click { target } => (ActionKind::Click, target.clone(), None),
+                    crate::action::Act::Invoke { target } => (ActionKind::Invoke, target.clone(), None),
+                    crate::action::Act::Toggle { target } => (ActionKind::Toggle, target.clone(), None),
+                    crate::action::Act::Send { target } => (ActionKind::Send, target.clone(), None),
+                    crate::action::Act::Delete { target } => (ActionKind::Delete, target.clone(), None),
+                    crate::action::Act::Pay { target } => (ActionKind::Pay, target.clone(), None),
+                    crate::action::Act::SetValue { target, text } => {
+                        (ActionKind::SetValue, target.clone(), Some(text.clone()))
+                    }
+                    crate::action::Act::Type { target, text } => {
+                        (ActionKind::Type, target.clone(), Some(text.clone()))
+                    }
+                    _ => (ActionKind::Unknown, TargetQuery::default(), None),
+                };
+                return Ok(Self {
+                    kind,
+                    target,
+                    text,
+                    act: Some(act),
+                });
+            }
+        };
         let mut target = TargetQuery::default();
         if let Some(t) = j.get("target") {
             if let Some(n) = t.get("name").and_then(|v| v.as_str()) {
@@ -393,6 +434,7 @@ impl ActionStep {
             kind,
             target,
             text,
+            act: None,
         })
     }
 
@@ -436,7 +478,7 @@ impl ActionStep {
         }
         format!(
             "kind={} target({}) text_len={}",
-            self.kind.code(),
+            self.kind_label(),
             t,
             self.text.as_ref().map(|s| s.chars().count()).unwrap_or(0)
         )
@@ -1057,5 +1099,45 @@ mod tests {
         let r = t.stream("{}", &mut |c| got.push_str(c));
         assert!(r.is_ok());
         assert_eq!(got, "ab");
+    }
+
+    #[test]
+    fn action_step_takes_the_other_21_kinds_and_never_drops_them() {
+        // 旧 8 个 UIA 动作：走原解析，act 为空，kind 不变
+        let old = ActionStep::from_json_str(r#"{"kind":"click","target":{"name":"OK"}}"#).unwrap();
+        assert_eq!(old.kind, ActionKind::Click);
+        assert!(old.act.is_none());
+        assert_eq!(old.kind_label(), "click");
+        // 手势：ActionStep 接住（不再 unknown kind 被 StepExtractor 静默丢掉）
+        let dc = ActionStep::from_json_str(r#"{"kind":"double_click","x":120,"y":80}"#).unwrap();
+        assert!(dc.act.is_some());
+        assert_eq!(dc.kind_label(), "double_click");
+        assert!(!dc.high_risk());
+        // 流里来一个手势步骤：同一帧就交出，不丢
+        let mut st = StreamState::new();
+        let step = r#"{"kind":"drag","x":1,"y":2,"to_x":300,"to_y":4}"#;
+        let chunk = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\n\n",
+            Json::Str(step.to_string()).render()
+        );
+        let got = st.push_chunk(&chunk);
+        assert_eq!(got.len(), 1, "手势步骤不能被静默丢掉");
+        assert_eq!(got[0].kind_label(), "drag");
+        // 认不出来的动作名：带正误示例的报错（还是 ActionStep 层的人话）
+        let err = ActionStep::from_json_str(r#"{"kind":"banana"}"#).unwrap_err();
+        assert!(err.contains("✗") || err.contains("banana"), "{}", err);
+        // 29 个动作全都能从 JSON 进 ActionStep
+        let mut ok = 0;
+        for n in crate::action::NAMES {
+            let ex = crate::action::example(n);
+            match ActionStep::from_json_str(ex) {
+                Ok(s) => {
+                    assert_eq!(s.kind_label(), n, "{}", ex);
+                    ok += 1;
+                }
+                Err(e) => panic!("{n} 解析不过：{e}"),
+            }
+        }
+        assert_eq!(ok, 29, "29/29 动作都能进 ActionStep");
     }
 }
