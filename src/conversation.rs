@@ -528,8 +528,7 @@ fn open_ws(url: &str, key: &str) -> Result<Ws, String> {
             req.headers_mut().insert("authorization", hv);
         }
     }
-    let (ws, _resp) = tungstenite::connect(req).map_err(|e| format!("连不上：{e}"))?;
-    Ok(ws)
+    crate::proxy::connect_ws(req)
 }
 
 /// 同步试连（限时）：连上把连接交回来，连不上 / 超时给 None。
@@ -825,6 +824,7 @@ fn curl_post(url: &str, key: &str, body: &str) -> Result<(u16, String), String> 
     if !key.trim().is_empty() {
         cfg.push_str(&format!("header = {:?}\n", format!("Authorization: Bearer {}", key.trim())));
     }
+    cfg.push_str(&crate::proxy::curl_for(url));
     let mut child = Command::new("curl")
         .args(["-sS", "-K", "-", "-w", "\\n%{http_code}"])
         .stdin(Stdio::piped())

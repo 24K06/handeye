@@ -817,6 +817,7 @@ impl CurlHearing {
         for h in headers {
             cfg.push_str(&format!("header = {:?}\n", h));
         }
+        cfg.push_str(&crate::proxy::curl_for(url));
         let mut child = Command::new("curl")
             .args(["-sS", "-K", "-", "-w", "\\n%{http_code}"])
             .stdin(Stdio::piped())

@@ -16,6 +16,7 @@ mod hearing;
 mod input_hook;
 mod key;
 mod laps;
+mod ledger;
 mod level_meter;
 mod listener;
 mod logging;
@@ -26,6 +27,7 @@ mod png;
 mod pointer_lease;
 mod phrases;
 mod probe;
+mod proxy;
 mod privacy;
 mod push_to_talk;
 mod replay;
@@ -603,6 +605,9 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
     report_settings_issue(root);
     let logger = Logger::init(root).ok();
     let s = load_settings(root);
+    if let Ok(m) = proxy::parse(&s.proxy) {
+        proxy::set_mode(m);
+    }
     let budget = Budget {
         max_steps: env::var("HANDEYE_MAX_STEPS")
             .ok()

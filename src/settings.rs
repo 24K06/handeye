@@ -16,6 +16,7 @@ pub const DEFAULT_SETTINGS_TEXT: &str = "\
 [budget]
 max_steps = 20
 max_ms = 120000
+spend_limit = 0
 
 [model]
 base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
@@ -33,6 +34,9 @@ base = \"https://api.openai.com/v1\"
 model = \"whisper-1\"
 api_key_env = \"HANDEYE_STT_API_KEY\"
 way = \"auto\"
+
+[net]
+proxy = \"\"
 
 [screen]
 fps = 30
@@ -87,6 +91,10 @@ pub struct Settings {
     pub image_long_side: u32,
     /// 多服务商（[services.<代号>] 段，可空）。
     pub services: Vec<crate::services::Service>,
+    /// 预算上限（[budget] spend_limit，美元；0 = 不限）。
+    pub spend_limit_usd: f64,
+    /// 代理（[net] proxy：空 = 跟随系统；none = 直连；其余是 HTTP 代理地址）。
+    pub proxy: String,
 }
 
 impl Default for Settings {
@@ -109,6 +117,8 @@ impl Default for Settings {
             image_quality: crate::crops::ImageQuality::Standard,
             image_long_side: crate::crops::SIDE_LIMIT,
             services: Vec::new(),
+            spend_limit_usd: 0.0,
+            proxy: String::new(),
         }
     }
 }
@@ -149,7 +159,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             });
         }
     };
-    let known_sections = ["budget", "model", "voice", "stt", "screen", "image"];
+    let known_sections = ["budget", "model", "voice", "stt", "net", "screen", "image"];
     let mut svc_text = String::new();
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
@@ -192,6 +202,23 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
                 Ok(n) if n > 0 => s.max_ms = n,
                 _ => note_issue(lineno, "budget", k, "不是正整数", &mut issue),
             },
+            ("budget", "spend_limit") => match unq.parse::<f64>() {
+                Ok(n) if n.is_finite() && n >= 0.0 => s.spend_limit_usd = n,
+                _ => note_issue(lineno, "budget", k, "不是非负数（0 表示不限）", &mut issue),
+            },
+            ("net", "proxy") => {
+                if crate::proxy::parse(unq).is_ok() {
+                    s.proxy = unq.to_string();
+                } else {
+                    note_issue(
+                        lineno,
+                        "net",
+                        k,
+                        "代理写法不对（留空 = 跟随系统，none = 直连，或 http://主机:端口）",
+                        &mut issue,
+                    );
+                }
+            }
             ("model", "base") => {
                 if unq.starts_with("http://") || unq.starts_with("https://") {
                     s.base = unq.to_string();
@@ -411,6 +438,25 @@ mod tests {
         let (s, issue) = parse_settings("[image]\nquality = \"original\"\n");
         assert!(issue.is_none());
         assert_eq!(s.image_quality, crate::crops::ImageQuality::Original);
+    }
+
+    #[test]
+    fn spend_limit_and_proxy_are_parsed_and_validated() {
+        let (s, issue) = parse_settings("[budget]\nspend_limit = 0.5\n[net]\nproxy = \"http://127.0.0.1:7890\"\n");
+        assert!(issue.is_none(), "{:?}", issue);
+        assert_eq!(s.spend_limit_usd, 0.5);
+        assert_eq!(s.proxy, "http://127.0.0.1:7890");
+        let (s, issue) = parse_settings("[budget]\nspend_limit = -1\n");
+        let issue = issue.expect("负数要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("budget", "spend_limit"));
+        assert_eq!(s.spend_limit_usd, 0.0);
+        let (s, issue) = parse_settings("[net]\nproxy = \"none\"\n");
+        assert!(issue.is_none());
+        assert_eq!(s.proxy, "none");
+        let (s, issue) = parse_settings("[net]\nproxy = \"socks5://x\"\n");
+        let issue = issue.expect("不支持的代理写法要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("net", "proxy"));
+        assert_eq!(s.proxy, "");
     }
 
     #[test]

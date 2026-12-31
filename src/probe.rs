@@ -827,13 +827,14 @@ impl Asking for CurlAsking {
         std::fs::create_dir_all(&dir).map_err(|e| Refusal::Other(format!("tempdir {e}")))?;
         let body_path = dir.join("body.json");
         std::fs::write(&body_path, body).map_err(|e| Refusal::Other(format!("write body {e}")))?;
-        let cfg = format!(
+        let mut cfg = format!(
             "url = {:?}\nrequest = \"POST\"\ndata-binary = \"@{}\"\nmax-time = {}\nheader = {:?}\nheader = \"Content-Type: application/json\"\n",
             url,
             body_path.display().to_string().replace('\\', "\\\\"),
             self.timeout_secs,
             format!("Authorization: Bearer {key}")
         );
+        cfg.push_str(&crate::proxy::curl_for(url));
         let mut child = Command::new("curl")
             .args(["-sS", "-K", "-", "-w", "\\n%{http_code}"])
             .stdin(Stdio::piped())

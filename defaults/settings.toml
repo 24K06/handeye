@@ -2,6 +2,7 @@
 [budget]
 max_steps = 20
 max_ms = 120000
+spend_limit = 0
 
 [model]
 base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -19,6 +20,9 @@ base = "https://api.openai.com/v1"
 model = "whisper-1"
 api_key_env = "HANDEYE_STT_API_KEY"
 way = "auto"
+
+[net]
+proxy = ""
 
 [screen]
 fps = 30
