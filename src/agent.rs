@@ -149,6 +149,10 @@ pub enum AgentEvent {
     Marker(String),
     /// Answer to a pending high-risk confirmation.
     Confirm { id: u64, approved: bool },
+    /// Microphone was lost mid-task (device unplugged / capture error).
+    MicLost,
+    /// Display geometry changed (resolution / monitor removed).
+    DisplayChanged,
     Quit,
 }
 
@@ -270,7 +274,34 @@ impl Agent {
 
     fn run_step(&mut self, step: ActionStep) {
         self.state = State::Executing;
-        let outcome = self.runner.execute(&step);
+        // Crash fallback: a panicking runner must not leave the loop wedged or keys held.
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.runner.execute(&step)
+        })) {
+            Ok(o) => o,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "panic".to_string()
+                };
+                crate::crash::record_if_installed("agent::run_step", &msg);
+                self.log(
+                    Channel::System,
+                    &format!("runner panic scrubbed={}", crate::crash::scrub_reason(&msg)),
+                );
+                self.runner.cancel();
+                self.queued.clear();
+                self.pending_confirm = None;
+                self.stats.errors += 1;
+                self.stats.steps_aborted += 1;
+                self.state = State::Idle;
+                self.started = None;
+                return;
+            }
+        };
         match &outcome {
             StepOutcome::Done => self.stats.steps_executed += 1,
             StepOutcome::Skipped => self.stats.steps_aborted += 1,
@@ -314,6 +345,14 @@ impl Agent {
             AgentEvent::Quit => {}
             AgentEvent::AudioLevel(_) => {}
             AgentEvent::Marker(m) => self.log(Channel::System, &format!("marker {}", m)),
+            AgentEvent::MicLost => {
+                self.log(Channel::System, "fault mic_lost");
+                self.cancel_current("mic_lost");
+            }
+            AgentEvent::DisplayChanged => {
+                self.log(Channel::System, "fault display_changed");
+                self.cancel_current("display_changed");
+            }
             AgentEvent::Input { event } => match event {
                 InputEvent::Takeover { .. } => {
                     if self.active() {

@@ -1,6 +1,8 @@
 mod agent;
 mod capture;
+mod crash;
 mod executor;
+mod fault;
 mod gate;
 mod input_hook;
 mod logging;
@@ -817,6 +819,28 @@ fn run_stream(
     res
 }
 
+
+fn cmd_suite(root: &Path) -> i32 {
+    crash::install_panic_hook(root);
+    let r = fault::run_suite(root);
+    for (name, ok, err) in &r.lines {
+        if *ok {
+            println!("SUITE_CASE {} ok", name);
+        } else {
+            println!("SUITE_CASE {} fail {}", name, err);
+        }
+    }
+    println!("SUITE total={} passed={} failed={}", r.total, r.passed, r.failed);
+    crash::uninstall_panic_hook();
+    if let Ok(log) = Logger::init(root) {
+        let _ = log.log(
+            Channel::System,
+            &format!("suite total={} passed={} failed={}", r.total, r.passed, r.failed),
+        );
+    }
+    if r.failed == 0 { 0 } else { 1 }
+}
+
 fn cmd_mic() -> i32 {
     let n = mic::device_count();
     match mic::probe(1000) {
@@ -946,6 +970,7 @@ fn main() {
         "prompt" => std::process::exit(cmd_prompt(&root)),
         "guide" => std::process::exit(cmd_guide()),
         "restore" => std::process::exit(cmd_restore(&root)),
+        "suite" => std::process::exit(cmd_suite(&root)),
         _ => {}
     }
     enable_dpi_awareness();
