@@ -29,6 +29,7 @@ mod transcriber;
 mod uia;
 mod update;
 mod usage;
+mod voice;
 mod watch;
 mod wire;
 

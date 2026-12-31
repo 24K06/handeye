@@ -25,6 +25,7 @@ api_key_env = \"HANDEYE_API_KEY\"
 [voice]
 hotkey = \"F8\"
 listen = \"hold\"
+wake = \"小助手\"
 
 [stt]
 base = \"https://api.openai.com/v1\"
@@ -60,6 +61,8 @@ pub struct Settings {
     pub api_key_env: String,
     pub hotkey: String,
     pub listen: String,
+    /// 常开麦时的唤醒词（[voice] wake，逗号分隔；空 = 什么都说）。
+    pub wake: String,
     pub stt_base: String,
     pub stt_model: String,
     pub stt_api_key_env: String,
@@ -81,6 +84,7 @@ impl Default for Settings {
             api_key_env: WireConfig::default().api_key_env,
             hotkey: "F8".to_string(),
             listen: "hold".to_string(),
+            wake: "小助手".to_string(),
             stt_base: crate::transcriber::DEFAULT_STT_BASE.to_string(),
             stt_model: crate::transcriber::DEFAULT_STT_MODEL.to_string(),
             stt_api_key_env: crate::transcriber::DEFAULT_STT_KEY_ENV.to_string(),
@@ -185,6 +189,9 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
                 } else {
                     note_issue(lineno, "voice", k, "快捷键写法不对（如 F8 / RCtrl / Mouse4 / F8+Ctrl）", &mut issue);
                 }
+            }
+            ("voice", "wake") => {
+                s.wake = unq.to_string();
             }
             ("voice", "listen") => {
                 if unq == "hold" || unq == "always" {
