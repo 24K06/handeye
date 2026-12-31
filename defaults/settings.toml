@@ -19,3 +19,7 @@ api_key_env = "HANDEYE_STT_API_KEY"
 
 [screen]
 fps = 30
+
+[image]
+quality = "standard"
+long_side = 1568

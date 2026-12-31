@@ -33,6 +33,10 @@ api_key_env = \"HANDEYE_STT_API_KEY\"
 
 [screen]
 fps = 30
+
+[image]
+quality = \"standard\"
+long_side = 1568
 ";
 
 pub const GUIDE_TEXT: &str = "\
@@ -61,6 +65,10 @@ pub struct Settings {
     pub stt_api_key_env: String,
     /// 连续抓屏帧率（[screen] fps，1–60，默认 30）。
     pub fps: u32,
+    /// 发图档位（[image] quality：original / standard / low，默认 standard）。
+    pub image_quality: crate::crops::ImageQuality,
+    /// 通用服务方长边上限（[image] long_side，256–4096，默认 1568）。
+    pub image_long_side: u32,
 }
 
 impl Default for Settings {
@@ -77,6 +85,8 @@ impl Default for Settings {
             stt_model: crate::transcriber::DEFAULT_STT_MODEL.to_string(),
             stt_api_key_env: crate::transcriber::DEFAULT_STT_KEY_ENV.to_string(),
             fps: crate::watch::DEFAULT_FPS,
+            image_quality: crate::crops::ImageQuality::Standard,
+            image_long_side: crate::crops::SIDE_LIMIT,
         }
     }
 }
@@ -117,7 +127,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             });
         }
     };
-    let known_sections = ["budget", "model", "voice", "stt", "screen"];
+    let known_sections = ["budget", "model", "voice", "stt", "screen", "image"];
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
         let l = raw.trim();
@@ -207,6 +217,14 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             ("screen", "fps") => match unq.parse::<u32>() {
                 Ok(n) if (1..=60).contains(&n) => s.fps = n,
                 _ => note_issue(lineno, "screen", k, "取值范围为 1–60", &mut issue),
+            },
+            ("image", "quality") => match crate::crops::ImageQuality::parse(unq) {
+                Some(q) => s.image_quality = q,
+                None => note_issue(lineno, "image", k, "只能是 original / standard / low", &mut issue),
+            },
+            ("image", "long_side") => match unq.parse::<u32>() {
+                Ok(n) if (256..=4096).contains(&n) => s.image_long_side = n,
+                _ => note_issue(lineno, "image", k, "取值范围为 256–4096", &mut issue),
             },
             _ => note_issue(lineno, &section, k, "未知配置项", &mut issue),
         }
@@ -325,6 +343,23 @@ mod tests {
 
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn image_section_is_parsed_and_validated() {
+        let (s, issue) = parse_settings("[image]\nquality = \"low\"\nlong_side = 1024\n");
+        assert!(issue.is_none(), "{:?}", issue);
+        assert_eq!(s.image_quality, crate::crops::ImageQuality::Low);
+        assert_eq!(s.image_long_side, 1024);
+        let (s, issue) = parse_settings("[image]\nquality = \"weird\"\n");
+        let issue = issue.expect("quality 非法要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("image", "quality"));
+        assert_eq!(s.image_quality, crate::crops::ImageQuality::Standard);
+        let (_, issue) = parse_settings("[image]\nlong_side = 5\n");
+        assert_eq!(issue.expect("long_side 越界要报").key, "long_side");
+        let (s, issue) = parse_settings("[image]\nquality = \"original\"\n");
+        assert!(issue.is_none());
+        assert_eq!(s.image_quality, crate::crops::ImageQuality::Original);
+    }
 
     #[test]
     fn screen_fps_is_validated_1_to_60() {

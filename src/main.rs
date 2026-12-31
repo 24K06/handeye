@@ -2,6 +2,7 @@ mod agent;
 mod ball;
 mod capture;
 mod crash;
+mod crops;
 mod executor;
 mod fault;
 mod frame;
