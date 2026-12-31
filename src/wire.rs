@@ -882,6 +882,17 @@ pub fn build_request_body(
     summary: &str,
     image_b64: Option<&str>,
 ) -> String {
+    build_request_body_with(cfg, utterance, summary, image_b64, SYSTEM_PROMPT)
+}
+
+/// Same, with the system prompt the caller picked (scenario prompt from `prompts/`).
+pub fn build_request_body_with(
+    cfg: &WireConfig,
+    utterance: &str,
+    summary: &str,
+    image_b64: Option<&str>,
+    system_prompt: &str,
+) -> String {
     let system = Json::Obj(vec![
         (
             "role".to_string(),
@@ -889,7 +900,7 @@ pub fn build_request_body(
         ),
         (
             "content".to_string(),
-            Json::Str(SYSTEM_PROMPT.to_string()),
+            Json::Str(system_prompt.to_string()),
         ),
     ]);
     let mut user_parts: Vec<Json> = Vec::new();

@@ -35,6 +35,7 @@ mod png;
 mod pointer_lease;
 mod phrases;
 mod probe;
+mod prompts;
 mod proto;
 mod proxy;
 mod privacy;
@@ -678,7 +679,8 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         api_key_env: s.api_key_env.clone(),
         timeout_secs: 60,
     };
-    let body = wire::build_request_body(&cfg, &utterance, &summary, image.as_deref());
+    let prompt = load_prompt(root);
+    let body = wire::build_request_body_with(&cfg, &utterance, &summary, image.as_deref(), &prompt);
 
     let stream_result: Result<(), String> = if let Some(path) = mock {
         match fs::read_to_string(&path) {
@@ -1234,6 +1236,19 @@ fn cmd_restore(root: &Path) -> i32 {
 }
 
 /// Startup hint when settings.toml has a bad item (names the exact line/item).
+fn report_prompt_issues(root: &Path) {
+    let l = prompts::load(root);
+    for c in &l.created {
+        println!("PROMPT {}", c);
+    }
+    for i in &l.issues {
+        println!("PROMPT_WARN {}", i);
+        if let Ok(lg) = Logger::init(root) {
+            let _ = lg.log(Channel::System, &format!("prompt warn {}", i));
+        }
+    }
+}
+
 fn report_settings_issue(root: &Path) {
     let (_s, issue) = settings::load_settings_checked(root);
     if let Some(i) = issue {
@@ -1284,6 +1299,7 @@ fn main() {
         _ => {}
     }
     report_settings_issue(&root);
+    report_prompt_issues(&root);
     let _ = usage::prune(&root, now_unix(), usage::RETENTION_DAYS);
     enable_dpi_awareness();
     let logger = Logger::init(&root).expect("init logger");

@@ -3,7 +3,8 @@
 //! * strict-ish validation that names the offending item and line (startup hint explains what
 //!   to fix, and defaults are used instead of crashing);
 //! * restore-to-default with timestamped backup of modified files;
-//! * prompts live in `prompts/system.txt`, re-read at startup so edits apply after restart;
+//! * prompts live in `prompts/` (one file per scene, see `prompts.rs`): read at startup, missing
+//!   files written back from built-in defaults, edits apply after restart;
 //! * "let AI help you edit" plain-text export (never includes credential values).
 
 use crate::agent::{DEFAULT_MAX_MS, DEFAULT_MAX_STEPS};
@@ -416,26 +417,31 @@ pub fn load_settings(root: &Path) -> Settings {
     load_settings_checked(root).0
 }
 
+/// 主任务提示词：读 `prompts/` 下按场景分好的文件，缺的补写、坏的报行号并用内置默认。
 pub fn load_prompt(root: &Path) -> String {
-    fs::read_to_string(root.join("prompts").join("system.txt"))
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| crate::wire::SYSTEM_PROMPT.to_string())
+    let (text, issues) = crate::prompts::load_main(root);
+    for i in &issues {
+        eprintln!("提示词有问题，已退回内置默认：{}", i);
+    }
+    text
 }
 
+/// 主任务提示词的内置默认原文（带 `//` 说明），与仓库 `defaults/prompts/system.txt` 一致。
 pub fn default_prompt_text() -> String {
-    format!("{}\n", crate::wire::SYSTEM_PROMPT)
+    crate::prompts::default_text("system.txt")
+        .unwrap_or(crate::wire::SYSTEM_PROMPT)
+        .replace("\r\n", "\n")
 }
 
-/// Files restored by `restore`: settings.toml and prompts/system.txt.
+/// Files restored by `restore`: settings.toml plus every prompt scene under prompts/.
 pub fn restore_defaults(root: &Path, ts: u64) -> Vec<(String, &'static str)> {
-    let files: Vec<(&str, String)> = vec![
-        ("settings.toml", DEFAULT_SETTINGS_TEXT.to_string()),
-        ("prompts/system.txt", default_prompt_text()),
-    ];
+    let mut files: Vec<(String, String)> = vec![("settings.toml".to_string(), DEFAULT_SETTINGS_TEXT.to_string())];
+    for (name, text) in crate::prompts::SCENES {
+        files.push((format!("prompts/{name}"), text.replace("\r\n", "\n")));
+    }
     let mut lines = Vec::new();
     for (rel, default_text) in files {
-        let path = root.join(rel);
+        let path = root.join(&rel);
         let current = fs::read_to_string(&path).ok();
         match current {
             Some(cur) if cur == default_text => lines.push((rel.to_string(), "unchanged")),
@@ -443,7 +449,7 @@ pub fn restore_defaults(root: &Path, ts: u64) -> Vec<(String, &'static str)> {
                 let bak = root
                     .join("backups")
                     .join(format!("restore_{}", ts))
-                    .join(rel);
+                    .join(&rel);
                 if let Some(parent) = bak.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -475,14 +481,13 @@ pub fn restore_defaults(root: &Path, ts: u64) -> Vec<(String, &'static str)> {
     lines
 }
 
-/// Plain-text block the user can copy to an AI to edit settings: current settings, prompt path,
+/// Plain-text block the user can copy to an AI to edit settings: current settings, prompt scenes,
 /// guidance, and an explicit reminder that credential *values* are not in the file (env name only).
 pub fn export_ai_text(root: &Path) -> String {
     let (s, issue) = load_settings_checked(root);
-    let prompt = load_prompt(root);
     let mut out = String::new();
     out.push_str("# HandEye 配置导出（让 AI 帮你改）\n\n");
-    out.push_str("请帮我修改下面的配置，只改 settings.toml / prompts/system.txt，不要写任何密钥值。\n\n");
+    out.push_str("请帮我修改下面的配置，只改 settings.toml 与 prompts/ 下的场景文件，不要写任何密钥值。\n\n");
     out.push_str("## settings.toml 当前内容\n");
     match fs::read_to_string(root.join("settings.toml")) {
         Ok(t) => out.push_str(&t),
@@ -496,9 +501,21 @@ pub fn export_ai_text(root: &Path) -> String {
     if let Some(i) = &issue {
         out.push_str(&format!("## 当前校验提示\n{}\n", i.hint()));
     }
-    out.push_str("\n## prompts/system.txt 路径与内容\n");
-    out.push_str(&prompt);
-    out.push_str("\n## 说明\n- 修改 settings.toml 重启生效；修改 prompts/system.txt 重启生效。\n- api_key_env 只写环境变量名，不要写 Key 值。\n- 改坏了运行 handeye restore 恢复默认（改过的文件会先备份）。\n");
+    out.push_str("\n## 提示词（prompts/ 目录，改后重启生效）\n");
+    out.push_str("- 以 // 开头的行是写给人看的说明，不会发给模型；{{名字}} … {{/名字}} 是条件片段，只在对应情形带上。\n");
+    for (name, default) in crate::prompts::SCENES {
+        out.push_str(&format!("\n### prompts/{}\n", name));
+        let path = root.join("prompts").join(name);
+        let body = match fs::read_to_string(&path) {
+            Ok(t) if !t.trim().is_empty() => t.replace("\r\n", "\n"),
+            _ => default.replace("\r\n", "\n"),
+        };
+        out.push_str(&body);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str("\n## 说明\n- 修改 settings.toml 重启生效；修改 prompts/ 下的文件重启生效。\n- api_key_env 只写环境变量名，不要写 Key 值。\n- 改坏了运行 handeye restore 恢复默认（改过的文件会先备份）。\n");
     out
 }
 
@@ -720,9 +737,13 @@ mod tests {
         let root = tmp("prompt");
         fs::create_dir_all(root.join("prompts")).unwrap();
         fs::write(root.join("prompts").join("system.txt"), "PROMPT_A\n").unwrap();
-        assert_eq!(load_prompt(&root), "PROMPT_A\n");
+        assert_eq!(load_prompt(&root), "PROMPT_A");
         fs::write(root.join("prompts").join("system.txt"), "PROMPT_B\n").unwrap();
-        assert_eq!(load_prompt(&root), "PROMPT_B\n");
+        assert_eq!(load_prompt(&root), "PROMPT_B");
+        // 其它场景文件缺失时自动补写，不崩
+        assert!(root.join("prompts").join("relook.txt").is_file());
+        assert!(root.join("prompts").join("annotate.txt").is_file());
+        assert!(root.join("prompts").join("notes.txt").is_file());
     }
 
     #[test]
