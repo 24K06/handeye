@@ -26,6 +26,7 @@ pictures_most = 20
 base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
 model = \"qwen-vl-max\"
 api_key_env = \"HANDEYE_API_KEY\"
+service_api = \"auto\"
 
 [voice]
 hotkey = \"F8\"
@@ -99,6 +100,8 @@ pub struct Settings {
     pub spend_limit_usd: f64,
     /// 代理（[net] proxy：空 = 跟随系统；none = 直连；其余是 HTTP 代理地址）。
     pub proxy: String,
+    /// 服务说哪套协议（[model] service_api：auto / responses / chat / messages）。
+    pub service_api: String,
     /// 诊断快照开关（[log] pictures，默认关）。
     pub pictures: bool,
     /// 诊断快照最多留几张（[log] pictures_most，1–200，默认 20）。
@@ -127,6 +130,7 @@ impl Default for Settings {
             services: Vec::new(),
             spend_limit_usd: 0.0,
             proxy: String::new(),
+            service_api: "auto".to_string(),
             pictures: false,
             pictures_most: crate::snaps::MOST,
         }
@@ -259,6 +263,10 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
                     s.api_key_env = unq.to_string();
                 }
             }
+            ("model", "service_api") => match unq {
+                "auto" | "responses" | "chat" | "messages" => s.service_api = unq.to_string(),
+                _ => note_issue(lineno, "model", k, "只能是 auto / responses / chat / messages", &mut issue),
+            },
             ("voice", "hotkey") => {
                 if crate::listener::HotkeySpec::parse(unq).is_ok() {
                     s.hotkey = unq.to_string();
@@ -476,6 +484,22 @@ mod tests {
         let issue = issue.expect("不支持的代理写法要报");
         assert_eq!((issue.section.as_str(), issue.key.as_str()), ("net", "proxy"));
         assert_eq!(s.proxy, "");
+    }
+
+    #[test]
+    fn service_api_is_parsed_and_validated() {
+        let (s, issue) = parse_settings("[model]\nservice_api = \"responses\"\n");
+        assert!(issue.is_none(), "{:?}", issue);
+        assert_eq!(s.service_api, "responses");
+        for v in ["chat", "messages", "auto"] {
+            let (s, issue) = parse_settings(&format!("[model]\nservice_api = \"{v}\"\n"));
+            assert!(issue.is_none(), "{v}: {:?}", issue);
+            assert_eq!(s.service_api, v);
+        }
+        let (s, issue) = parse_settings("[model]\nservice_api = \"grpc\"\n");
+        let issue = issue.expect("不认识的协议要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("model", "service_api"));
+        assert_eq!(s.service_api, "auto");
     }
 
     #[test]

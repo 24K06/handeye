@@ -30,6 +30,7 @@ mod png;
 mod pointer_lease;
 mod phrases;
 mod probe;
+mod proto;
 mod proxy;
 mod privacy;
 mod push_to_talk;

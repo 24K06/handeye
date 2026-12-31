@@ -89,6 +89,11 @@ impl Key {
     }
 }
 
+/// 把文本里 `sk-…` 形状的串换成 `[key]`（手里没有具体 Key 时也能脱敏）。
+pub fn mask(text: &str) -> String {
+    mask_sk(text)
+}
+
 /// 扫描 `sk-` 开头的 token（到空白或引号/括号为止），换成 `[key]`。
 fn mask_sk(text: &str) -> String {
     let bytes = text.as_bytes();

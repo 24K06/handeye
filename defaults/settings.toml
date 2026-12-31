@@ -12,6 +12,7 @@ pictures_most = 20
 base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 model = "qwen-vl-max"
 api_key_env = "HANDEYE_API_KEY"
+service_api = "auto"
 
 [voice]
 hotkey = "F8"
