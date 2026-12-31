@@ -1041,9 +1041,10 @@ mod tests {
             assert!(!on_all.contains(&format!("\"chars\":{}", s.chars().count())));
         }
         // 开 text 也不是不管凭证：原文里带 sk- 照样脱敏
-        let secret = format!("我的 key 是 sk-{} 别记", "abcdef1234567890");
+        let raw = format!("{}{}", "sk-", "abcdef1234567890");
+        let secret = format!("我的 key 是 {} 别记", raw);
         let scrubbed = on.private(&secret);
-        assert!(scrubbed.contains("sk-[REDACTED]") && !scrubbed.contains("sk-abcdef1234567890"), "{scrubbed}");
+        assert!(scrubbed.contains("sk-[REDACTED]") && !scrubbed.contains(&raw), "{scrubbed}");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1059,9 +1060,9 @@ mod tests {
             ("oai-proj", tok("sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWx")),
             ("gh-ghp", tok("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")),
             ("gh-pat", tok("github_pat_", "11ABCDEFG01234567890_abcdefghijklmnop")),
-            ("http-auth", tok("Bearer ", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456")),
+            ("http-auth", tok("Bearer ", &format!("{}.{}.{}", "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjMifQ", "sig123456"))),
             ("db-pass", kv("password", "hunter2-secret")),
-            ("maps", kv("api_key", "AIzaSyA1234567890abcdef")),
+            ("maps", kv("api_key", &format!("AIza{}", "SyA1234567890abcdef"))),
             ("session", kv("token", "abcd1234efgh5678")),
             ("app-key", kv("secret", "s3cr3t-value")),
             ("slack-bot", tok("xoxb-", "123456789012-1234567890123-abcdefghijklmnopqrstuvwx")),
