@@ -42,7 +42,7 @@ pub fn is_confirm(utterance: &str) -> bool {
             return true;
         }
     }
-    matches!(c, "可以" | "好" | "好的" | "行" | "同意" | "对")
+    matches!(c, "可以" | "好" | "好的" | "行" | "同意" | "对" | "没问题")
         || matches!(
             words(utterance).first().map(|s| s.as_str()),
             Some("yes") | Some("ok") | Some("okay") | Some("confirm") | Some("sure") | Some("yep")
