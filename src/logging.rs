@@ -147,9 +147,9 @@ impl Logger {
         self.dir.join(channel.file_name())
     }
 
-    fn rotate(&self, path: &Path) -> std::io::Result<()> {
+    fn rotate(&self, path: &Path, incoming: u64) -> std::io::Result<()> {
         let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if len < MAX_FILE_BYTES {
+        if len == 0 || len + incoming <= MAX_FILE_BYTES {
             return Ok(());
         }
         let oldest = format!("{}.{}", path.display(), MAX_ROTATIONS);
@@ -169,9 +169,10 @@ impl Logger {
 
     pub fn log(&self, channel: Channel, msg: &str) -> std::io::Result<()> {
         let path = self.path(channel);
-        self.rotate(&path)?;
+        let line = format!("{}\t{}\t{}\n", now_secs(), channel.name(), desensitize(msg));
+        self.rotate(&path, line.len() as u64)?;
         let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-        writeln!(f, "{}\t{}\t{}", now_secs(), channel.name(), desensitize(msg))
+        f.write_all(line.as_bytes())
     }
 
     pub fn export(&self, out_dir: &Path) -> std::io::Result<usize> {
