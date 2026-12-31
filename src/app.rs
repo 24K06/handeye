@@ -385,6 +385,15 @@ mod tests {
                 }
                 alive2.store(false, Ordering::SeqCst);
             });
+            // 等界面线程真的开始转圈再改设置（机器忙时线程调度可能晚一拍）
+            let ready = std::time::Instant::now();
+            while ui_ticks.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    ready.elapsed() <= Duration::from_secs(2),
+                    "fake UI thread never started"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
 
             let mut worst = Duration::ZERO;
             for round in 0..3u32 {
