@@ -39,7 +39,8 @@ windows62 = { package = "windows", version = "0.62", features = ["Win32_Foundati
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# T-042/D4：保留 unwind，crash.rs 的 panic hook + Agent catch_unwind 才能在 release 下接住崩溃、写 crashes.jsonl、给人话并归还指针/按键；abort 会让 release 版 suite 直接 0xC0000409 退出
+panic = "unwind"
 strip = true
 
 [profile.dev.package.jpeg-encoder]
