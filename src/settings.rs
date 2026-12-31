@@ -22,6 +22,9 @@ spend_limit = 0
 [log]
 pictures = false
 pictures_most = 20
+text = false
+keep_days = 14
+max_total_mb = 100
 
 [model]
 base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
@@ -121,6 +124,12 @@ pub struct Settings {
     pub pictures: bool,
     /// 诊断快照最多留几张（[log] pictures_most，1–200，默认 20）。
     pub pictures_most: usize,
+    /// 运行日志是否记语音/打字原文（[log] text，默认 false = 只记字数）。
+    pub log_text: bool,
+    /// 运行日志保留天数（[log] keep_days，0–3650，0 = 不按天删，默认 14）。
+    pub log_keep_days: u64,
+    /// 运行日志总量上限 MB（[log] max_total_mb，0–100000，0 = 不限，默认 100）。
+    pub log_max_total_mb: u64,
     /// 主循环稳态（[steady] 段，T-032）：等稳、重看、确认过期、重试、静默、回看、空闲清场。
     pub steady: crate::steady::SteadyConfig,
 }
@@ -150,6 +159,9 @@ impl Default for Settings {
             service_api: "auto".to_string(),
             pictures: false,
             pictures_most: crate::snaps::MOST,
+            log_text: false,
+            log_keep_days: 14,
+            log_max_total_mb: 100,
             steady: crate::steady::SteadyConfig::default(),
         }
     }
@@ -246,6 +258,19 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             ("log", "pictures_most") => match unq.parse::<usize>() {
                 Ok(n) if (1..=200).contains(&n) => s.pictures_most = n,
                 _ => note_issue(lineno, "log", k, "取值范围为 1–200", &mut issue),
+            },
+            ("log", "text") => match unq {
+                "true" => s.log_text = true,
+                "false" => s.log_text = false,
+                _ => note_issue(lineno, "log", k, "只能是 true 或 false", &mut issue),
+            },
+            ("log", "keep_days") => match unq.parse::<u64>() {
+                Ok(n) if n <= 3650 => s.log_keep_days = n,
+                _ => note_issue(lineno, "log", k, "取值范围为 0–3650（0 表示不按天删）", &mut issue),
+            },
+            ("log", "max_total_mb") => match unq.parse::<u64>() {
+                Ok(n) if n <= 100_000 => s.log_max_total_mb = n,
+                _ => note_issue(lineno, "log", k, "取值范围为 0–100000（0 表示不限）", &mut issue),
             },
             ("net", "proxy") => {
                 if crate::proxy::parse(unq).is_ok() {
@@ -415,6 +440,16 @@ pub fn load_settings_checked(root: &Path) -> (Settings, Option<SettingsIssue>) {
 
 pub fn load_settings(root: &Path) -> Settings {
     load_settings_checked(root).0
+}
+
+/// 运行日志选项（[log] text / keep_days / max_total_mb），给 `logging::Logger` 用。
+pub fn log_config(root: &Path) -> crate::logging::LogConfig {
+    let s = load_settings(root);
+    crate::logging::LogConfig {
+        text: s.log_text,
+        keep_days: s.log_keep_days,
+        max_total_mb: s.log_max_total_mb,
+    }
 }
 
 /// 主任务提示词：读 `prompts/` 下按场景分好的文件，缺的补写、坏的报行号并用内置默认。
@@ -601,6 +636,26 @@ mod tests {
         let (s, issue) = parse_settings("[log]\npictures_most = 999\n");
         assert!(issue.is_some());
         assert_eq!(s.pictures_most, 20);
+    }
+
+    #[test]
+    fn log_text_and_retention_defaults_and_bounds() {
+        let d = Settings::default();
+        assert_eq!((d.log_text, d.log_keep_days, d.log_max_total_mb), (false, 14, 100));
+        let (s, issue) = parse_settings("[log]\ntext = true\nkeep_days = 0\nmax_total_mb = 0\n");
+        assert!(issue.is_none(), "{:?}", issue);
+        assert!(s.log_text);
+        assert_eq!((s.log_keep_days, s.log_max_total_mb), (0, 0));
+        let (_, issue) = parse_settings("[log]\ntext = maybe\n");
+        assert_eq!(issue.expect("非 true/false 要报").key, "text");
+        let (_, issue) = parse_settings("[log]\nkeep_days = 9999\n");
+        assert_eq!(issue.expect("超过 3650 要报").key, "keep_days");
+        let (_, issue) = parse_settings("[log]\nmax_total_mb = 999999\n");
+        assert_eq!(issue.expect("超过 100000 要报").key, "max_total_mb");
+        // 没写 [log] 新键时取默认值
+        let (s, issue) = parse_settings("[log]\npictures = false\n");
+        assert!(issue.is_none());
+        assert_eq!((s.log_text, s.log_keep_days, s.log_max_total_mb), (false, 14, 100));
     }
 
     #[test]

@@ -288,6 +288,14 @@ impl Agent {
         }
     }
 
+    /// 语音原文 / 打字内容：默认只给字数，开 log.text 才给全文（交给 Logger 按设置决定）。
+    fn private(&self, s: &str) -> String {
+        match &self.log {
+            Some(l) => l.private(s),
+            None => format!("{{\"chars\":{}}}", s.chars().count()),
+        }
+    }
+
     fn remaining_ms(&self) -> u64 {
         match self.started {
             Some(t) => {
@@ -386,13 +394,19 @@ impl Agent {
             StepOutcome::Aborted(_) => self.stats.steps_aborted += 1,
             StepOutcome::NotExecuted(_) => self.stats.steps_aborted += 1,
         }
+        // 打字/填值的内容：默认只记字数，开 log.text 才记全文（原文先脱敏）
+        let text_field = match &step.text {
+            Some(text) => format!(" text={}", self.private(text)),
+            None => String::new(),
+        };
         self.log(
             Channel::Operation,
             &format!(
-                "step kind={} outcome={} id={}",
+                "step kind={} outcome={} id={}{}",
                 step.kind.code(),
                 outcome.code(),
-                self.current_id
+                self.current_id,
+                text_field
             ),
         );
         if self.state == State::Executing {
@@ -644,9 +658,10 @@ impl Agent {
                 self.log(
                     Channel::Operation,
                     &format!(
-                        "utterance start id={} chars={} past={}",
+                        "utterance start id={} chars={} text={} past={}",
                         id,
                         text.chars().count(),
+                        self.private(&text),
                         self.past.len(self.now)
                     ),
                 );
@@ -1515,5 +1530,78 @@ mod tests {
         // The look-back entry (2 h / last 8) survives the idle clear.
         assert_eq!(agent.past.len(1_100), 1);
         assert_eq!(agent.past.get(1_100, 0).map(|(_, s)| s), Some("打开设置".to_string()));
+    }
+
+    // ---------- T-037 运行日志：语音原文与打字按设置只记字数或全文 ----------
+
+    fn run_jsonl(dir: &std::path::Path) -> String {
+        crate::logging::run_logs(&dir.join("logs"))
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .collect()
+    }
+
+    fn speak_and_type(logger: Logger) {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let runner = RecordingRunner { rec, delay_ms: 0 };
+        let mut agent = Agent::new(Box::new(runner), Budget::default(), Some(logger));
+        agent.handle_at(AgentEvent::Utterance { id: 1, text: "帮我打开记事本".to_string() }, 0);
+        let step = ActionStep::new(
+            ActionKind::Type,
+            TargetQuery::by_name("输入框"),
+            Some("你好世界，这是打字的原文".to_string()),
+        );
+        agent.handle_at(AgentEvent::ModelStep { id: 1, step }, 10);
+        drop(agent);
+    }
+
+    #[test]
+    fn utterance_and_typed_text_are_length_only_by_default_and_full_with_log_text_2_of_2_each() {
+        let voice = "帮我打开记事本";
+        let typed = "你好世界，这是打字的原文";
+        // 默认（[log] text = false）：语音与打字都只记字数
+        let (logger, dir) = buffer_named("t037_private_off");
+        assert!(!logger.logs_text());
+        speak_and_type(logger);
+        let run = run_jsonl(&dir);
+        let mut off_ok = 0;
+        if run.contains(&format!("chars={}", voice.chars().count()))
+            && !run.contains(voice)
+        {
+            off_ok += 1;
+        }
+        if run.contains(&format!("\\\"chars\\\":{}", typed.chars().count()))
+            && !run.contains(typed)
+        {
+            off_ok += 1;
+        }
+        assert_eq!(off_ok, 2, "默认只记字数的两条（语音/打字）：{run}");
+
+        // 开 log.text = true：语音与打字都记全文
+        let dir2 = std::env::temp_dir().join(format!(
+            "handeye_agent_test_{}_t037_private_on",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let logger_on = Logger::start(
+            &dir2.join("logs"),
+            crate::logging::LogConfig {
+                text: true,
+                keep_days: 0,
+                max_total_mb: 0,
+            },
+        )
+        .expect("logger");
+        assert!(logger_on.logs_text());
+        speak_and_type(logger_on);
+        let run_on = run_jsonl(&dir2);
+        let mut on_ok = 0;
+        if run_on.contains(voice) {
+            on_ok += 1;
+        }
+        if run_on.contains(typed) {
+            on_ok += 1;
+        }
+        assert_eq!(on_ok, 2, "开 log.text 后记全文的两条（语音/打字）：{run_on}");
     }
 }

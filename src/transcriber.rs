@@ -246,6 +246,14 @@ impl Transcriber {
         }
     }
 
+    /// 听写出来的原文：默认只给字数，开 log.text 才给全文。
+    fn private(&self, s: &str) -> String {
+        match &self.log {
+            Some(l) => l.private(s),
+            None => format!("{{\"chars\":{}}}", s.chars().count()),
+        }
+    }
+
     /// Transcribe one WAV clip. On success returns the text; on failure returns a plain
     /// Chinese message that is safe to show to the user and to log.
     pub fn transcribe(&mut self, wav: &[u8]) -> Result<String, String> {
@@ -278,7 +286,12 @@ impl Transcriber {
                     Ok(text) => {
                         self.log_line(
                             Channel::Ai,
-                            &format!("stt ok attempt={} chars={}", attempt, text.chars().count()),
+                            &format!(
+                                "stt ok attempt={} chars={} text={}",
+                                attempt,
+                                text.chars().count(),
+                                self.private(&text)
+                            ),
                         );
                         return Ok(text);
                     }

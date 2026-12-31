@@ -252,12 +252,12 @@ fn case_crash_fallback() -> Result<(), String> {
     if a.stats.errors != 1 {
         return Err("崩溃未计错误".into());
     }
-    let text = std::fs::read_to_string(root.join(crate::crash::CRASH_FILE)).map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(crate::crash::crashes_path(&root)).map_err(|e| e.to_string())?;
     let tok = ["sk-", "live-", "abcdef123456"].concat();
     if text.contains(&tok) || text.contains("银行卡密码") {
         return Err("崩溃记录泄露凭证或语音原文".into());
     }
-    if !text.contains("version=0.0.1 build=1") || !text.contains("location=") {
+    if !text.contains("\"version\":\"0.0.1 build=1\"") || !text.contains("\"place\":") {
         return Err("崩溃记录缺少版本或位置".into());
     }
     Ok(())

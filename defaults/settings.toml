@@ -7,6 +7,9 @@ spend_limit = 0
 [log]
 pictures = false
 pictures_most = 20
+text = false
+keep_days = 14
+max_total_mb = 100
 
 [model]
 base = "https://dashscope.aliyuncs.com/compatible-mode/v1"

@@ -25,9 +25,10 @@
 
 | 文件 | 内容 | 保留 |
 |---|---|---|
-| `logs/system.log`、`operation.log`、`ai.log` | 只记时间、动作、长度、结果；**不记语音原文、不记输入文字** | 单文件 64KB，滚动保留 3 份（超限旧文件删除） |
+| `logs/system.log`、`operation.log`、`ai.log` | 只记时间、动作、长度、结果；默认**不记语音原文、不记输入文字**（`[log] text = true` 才记原文，仍先脱敏） | 单文件 64KB，滚动保留 3 份（超限旧文件删除） |
+| `logs/run-*.jsonl` | 每次运行一份 JSONL（时间/相对毫秒/级别/模块/事件/消息），字段齐；语音与打字默认只记字数 | 单卷 16MB 换卷；按 `keep_days`（默认 14 天）与 `max_total_mb`（默认 100MB）清理 |
 | `usage/usage.jsonl` | 只记时间、动作名、字符数（无内容） | 超过 7 天自动删除（启动时和 `handeye usage prune` 执行） |
-| `crash.log` | 只记时间、版本、代码位置、脱敏原因（过滤凭证片段，不含语音原文） | 手工清理或随诊断包导出 |
+| `logs/crashes.jsonl` | 只记时间、版本、线程、代码位置、脱敏后的原因首段（仅 ASCII，不含语音/屏幕内容） | 封顶 1MB，写满后从最新一条重新开始；随诊断包导出 |
 | `secrets/*.dpapi` | DPAPI 加密的 Key | 你 `handeye secret remove` 或手动删 |
 | `backups/` | `restore` 前自动备份的旧配置 | 手工清理 |
 | `exports/让AI帮你改.txt` | 导出给 AI 的配置文本（不含 Key 值） | 手工清理 |
@@ -53,5 +54,5 @@
 
 ## 你的权利
 
-- 随时删除 `logs/`、`usage/`、`crash.log`、`secrets/`、`backups/` 下任意文件，程序不依赖它们运行。
+- 随时删除 `logs/`（含运行日志与 `crashes.jsonl`）、`usage/`、`secrets/`、`backups/` 下任意文件，程序不依赖它们运行。
 - 换机迁移：只需带上 `settings.toml`、`prompts/system.txt`，Key 重新设置即可。
