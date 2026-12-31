@@ -43,6 +43,7 @@ mod sim;
 mod snaps;
 mod snapshot;
 mod start_menu;
+mod steady;
 mod track;
 mod transcriber;
 mod trouble;
@@ -647,6 +648,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         log: Logger::init(root).ok(),
     };
     let mut ag = Agent::new(Box::new(runner), budget, Logger::init(root).ok());
+    ag.set_steady(s.steady);
     let (tx, rx) = channel::<AgentEvent>();
     let handle = std::thread::spawn(move || {
         ag.run(&rx);

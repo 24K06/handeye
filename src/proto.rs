@@ -947,18 +947,25 @@ pub fn read_all(api: Api, bytes: &[u8]) -> (Vec<ActionStep>, Vec<Ev>, Option<Str
 pub struct Quiet {
     last_ms: u64,
     thinking: bool,
+    quiet_ms: u64,
+    think_ms: u64,
 }
 
 impl Quiet {
     pub fn new(now_ms: u64) -> Self {
-        Self { last_ms: now_ms, thinking: false }
+        Self::with_limits(now_ms, QUIET.as_millis() as u64, QUIET_THINKING.as_millis() as u64)
+    }
+
+    /// 带自定义时限（[steady] quiet_ms / quiet_think_ms 用；默认 12 秒 / 60 秒）。
+    pub fn with_limits(now_ms: u64, quiet_ms: u64, think_ms: u64) -> Self {
+        Self { last_ms: now_ms, thinking: false, quiet_ms, think_ms }
     }
 
     pub fn limit_ms(&self) -> u64 {
         if self.thinking {
-            QUIET_THINKING.as_millis() as u64
+            self.think_ms
         } else {
-            QUIET.as_millis() as u64
+            self.quiet_ms
         }
     }
 
@@ -974,9 +981,20 @@ impl Quiet {
         }
     }
 
+    /// 收到思考片段：说明“在想”，静默时限放宽，并刷新静默起点。
+    pub fn note_think(&mut self, now_ms: u64) {
+        self.last_ms = now_ms;
+        self.thinking = true;
+    }
+
     /// 到这一刻还没新字节、且已经过了时限？
     pub fn expired(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.last_ms) >= self.limit_ms()
+    }
+
+    /// 离超时还有多久（毫秒，至少 0）。
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.limit_ms().saturating_sub(now_ms.saturating_sub(self.last_ms))
     }
 }
 

@@ -50,6 +50,20 @@ fps = 30
 quality = \"standard\"
 long_side = 1568
 
+[steady]
+still_ms = 1500
+still_most_ms = 6000
+relook_ms = 800
+relook_extra = 2
+confirm_fresh_ms = 60000
+retry_most = 30
+retry_window_ms = 60000
+quiet_ms = 12000
+quiet_think_ms = 60000
+earlier_for_ms = 7200000
+earlier_most = 8
+idle_clear_ms = 180000
+
 # 多服务商（可选）：每家一段 [services.<代号>]，可填 name / url / key_env / model / speech_model
 # [services.openrouter]
 # name = \"OpenRouter\"
@@ -106,6 +120,8 @@ pub struct Settings {
     pub pictures: bool,
     /// 诊断快照最多留几张（[log] pictures_most，1–200，默认 20）。
     pub pictures_most: usize,
+    /// 主循环稳态（[steady] 段，T-032）：等稳、重看、确认过期、重试、静默、回看、空闲清场。
+    pub steady: crate::steady::SteadyConfig,
 }
 
 impl Default for Settings {
@@ -133,6 +149,7 @@ impl Default for Settings {
             service_api: "auto".to_string(),
             pictures: false,
             pictures_most: crate::snaps::MOST,
+            steady: crate::steady::SteadyConfig::default(),
         }
     }
 }
@@ -173,7 +190,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             });
         }
     };
-    let known_sections = ["budget", "log", "model", "voice", "stt", "net", "screen", "image"];
+    let known_sections = ["budget", "log", "model", "voice", "stt", "net", "screen", "image", "steady"];
     let mut svc_text = String::new();
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
@@ -330,6 +347,54 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             ("image", "long_side") => match unq.parse::<u32>() {
                 Ok(n) if (256..=4096).contains(&n) => s.image_long_side = n,
                 _ => note_issue(lineno, "image", k, "取值范围为 256–4096", &mut issue),
+            },
+            ("steady", "still_ms") => match unq.parse::<u64>() {
+                Ok(n) if (100..=10_000).contains(&n) => s.steady.still_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 100–10000", &mut issue),
+            },
+            ("steady", "still_most_ms") => match unq.parse::<u64>() {
+                Ok(n) if (500..=60_000).contains(&n) => s.steady.still_most_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 500–60000", &mut issue),
+            },
+            ("steady", "relook_ms") => match unq.parse::<u64>() {
+                Ok(n) if (50..=5_000).contains(&n) => s.steady.relook_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 50–5000", &mut issue),
+            },
+            ("steady", "relook_extra") => match unq.parse::<u32>() {
+                Ok(n) if (0..=10).contains(&n) => s.steady.relook_extra = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 0–10", &mut issue),
+            },
+            ("steady", "confirm_fresh_ms") => match unq.parse::<u64>() {
+                Ok(n) if (1_000..=600_000).contains(&n) => s.steady.confirm_fresh_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 1000–600000", &mut issue),
+            },
+            ("steady", "retry_most") => match unq.parse::<u32>() {
+                Ok(n) if (1..=1_000).contains(&n) => s.steady.retry_most = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 1–1000", &mut issue),
+            },
+            ("steady", "retry_window_ms") => match unq.parse::<u64>() {
+                Ok(n) if (1_000..=3_600_000).contains(&n) => s.steady.retry_window_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 1000–3600000", &mut issue),
+            },
+            ("steady", "quiet_ms") => match unq.parse::<u64>() {
+                Ok(n) if (1_000..=120_000).contains(&n) => s.steady.quiet_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 1000–120000", &mut issue),
+            },
+            ("steady", "quiet_think_ms") => match unq.parse::<u64>() {
+                Ok(n) if (1_000..=600_000).contains(&n) => s.steady.quiet_think_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 1000–600000", &mut issue),
+            },
+            ("steady", "earlier_for_ms") => match unq.parse::<u64>() {
+                Ok(n) if (60_000..=86_400_000).contains(&n) => s.steady.earlier_for_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 60000–86400000", &mut issue),
+            },
+            ("steady", "earlier_most") => match unq.parse::<usize>() {
+                Ok(n) if (1..=50).contains(&n) => s.steady.earlier_most = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 1–50", &mut issue),
+            },
+            ("steady", "idle_clear_ms") => match unq.parse::<u64>() {
+                Ok(n) if (1_000..=3_600_000).contains(&n) => s.steady.idle_clear_ms = n,
+                _ => note_issue(lineno, "steady", k, "取值范围为 1000–3600000", &mut issue),
             },
             _ => note_issue(lineno, &section, k, "未知配置项", &mut issue),
         }
@@ -519,6 +584,30 @@ mod tests {
         let (s, issue) = parse_settings("[log]\npictures_most = 999\n");
         assert!(issue.is_some());
         assert_eq!(s.pictures_most, 20);
+    }
+
+    #[test]
+    fn steady_section_defaults_and_bounds() {
+        let d = Settings::default().steady;
+        assert_eq!((d.still_ms, d.still_most_ms, d.relook_ms, d.relook_extra), (1500, 6000, 800, 2));
+        assert_eq!((d.confirm_fresh_ms, d.retry_most, d.retry_window_ms), (60_000, 30, 60_000));
+        assert_eq!((d.quiet_ms, d.quiet_think_ms), (12_000, 60_000));
+        assert_eq!((d.earlier_for_ms, d.earlier_most, d.idle_clear_ms), (7_200_000, 8, 180_000));
+
+        let (s, issue) = parse_settings(
+            "[steady]\nstill_ms = 2000\nrelook_extra = 3\nearlier_most = 12\nidle_clear_ms = 100\n",
+        );
+        let issue = issue.expect("越界的 idle_clear_ms 要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("steady", "idle_clear_ms"));
+        assert_eq!(s.steady.still_ms, 2000);
+        assert_eq!(s.steady.relook_extra, 3);
+        assert_eq!(s.steady.earlier_most, 12);
+        assert_eq!(s.steady.idle_clear_ms, 180_000);
+
+        // An older settings file without [steady] keeps the built-in defaults silently.
+        let (s, issue) = parse_settings("[budget]\nmax_steps = 10\n");
+        assert!(issue.is_none(), "{:?}", issue);
+        assert_eq!(s.steady, Settings::default().steady);
     }
 
     #[test]

@@ -36,6 +36,20 @@ fps = 30
 quality = "standard"
 long_side = 1568
 
+[steady]
+still_ms = 1500
+still_most_ms = 6000
+relook_ms = 800
+relook_extra = 2
+confirm_fresh_ms = 60000
+retry_most = 30
+retry_window_ms = 60000
+quiet_ms = 12000
+quiet_think_ms = 60000
+earlier_for_ms = 7200000
+earlier_most = 8
+idle_clear_ms = 180000
+
 # 多服务商（可选）：每家一段 [services.<代号>]，可填 name / url / key_env / model / speech_model
 # [services.openrouter]
 # name = "OpenRouter"

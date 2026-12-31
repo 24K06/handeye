@@ -14,13 +14,22 @@
 //!   * steps beyond `Budget::max_steps` or past `Budget::max_ms` stop the task;
 //!   * high-risk steps (send / delete / pay) wait for an explicit `Confirm` event.
 //!
-//! Reference note: the event-loop / cancellation ideas are only *learned* from the SayHand
-//! project; no code from it is copied or reused.
+//! Steady rules (T-032, see `steady.rs`): a confirmation expires after 60 s, a silent model
+//! times out (12 s, 60 s while thinking), retries are capped at 30 per minute (then the task
+//! stops with a notice), a finished step schedules one automatic re-look 800 ms later (up to
+//! 2 more looks, then hand over to the human), the last 8 entries within 2 hours stay
+//! look-back-able, and 180 s without any event clears the scene with one log line. While a
+//! task is active the loop wakes exactly at the next rule deadline instead of polling.
+//!
+//! Reference note: the event-loop / cancellation / steady ideas are only *learned* from the
+//! SayHand project; no code from it is copied or reused.
 
 #![allow(dead_code)]
 
 use crate::input_hook::{InputEvent, StopReason};
 use crate::logging::{Channel, Logger};
+use crate::proto::Quiet;
+use crate::steady::{self, Earlier, LookNext, Relooker, RetryGate, SteadyConfig};
 use crate::wire::ActionStep;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -135,12 +144,16 @@ pub enum AgentEvent {
     ModelDelta { id: u64, text: String },
     /// One complete action parsed from the model stream.
     ModelStep { id: u64, step: ActionStep },
+    /// A thinking delta (the model is reasoning; the quiet limit relaxes to 60 s).
+    ModelThink { id: u64 },
     /// The model stream ended normally.
     ModelDone { id: u64 },
     /// The model stream failed (network, auth, timeout...).
     ModelError { id: u64, message: String },
     /// Execution result pushed back into the loop.
     ExecResult { id: u64, code: String },
+    /// Result of a re-look: is the screen still wrong after the step?
+    RelookResult { id: u64, still_wrong: bool },
     /// Input hook event (takeover / stop).
     Input { event: InputEvent },
     /// Microphone level sample 0-100.
@@ -167,7 +180,21 @@ pub struct AgentStats {
     pub budget_stops: u32,
     pub confirms_asked: u32,
     pub confirms_denied: u32,
+    /// Pending confirmations that expired after 60 s without an answer.
+    pub confirms_expired: u32,
     pub errors: u32,
+    /// Automatic re-looks taken after a finished step.
+    pub relooks: u32,
+    /// Re-looks that ended with "hand over to the human" (still wrong after 3 looks).
+    pub relook_handovers: u32,
+    /// Model retries scheduled (inside the 60 s / 30 retry window).
+    pub retries: u32,
+    /// Tasks stopped because the retry cap was reached.
+    pub retry_stops: u32,
+    /// Model quiet timeouts (12 s without bytes, 60 s while thinking).
+    pub model_timeouts: u32,
+    /// Idle clears (180 s without any event).
+    pub idle_clears: u32,
     /// Messages actually delivered to the loop (idle expects 0 over a quiet window).
     pub wakeups: u32,
     /// Deadline re-arms while a task is active (idle expects 0).
@@ -183,11 +210,30 @@ pub struct Agent {
     started: Option<Instant>,
     pending_confirm: Option<ActionStep>,
     queued: VecDeque<ActionStep>,
+    /// Steady rules (T-032): defaults until `set_steady` loads settings.
+    pub steady: SteadyConfig,
+    /// Clock origin for the steady rules; `now` is milliseconds since then.
+    t0: Instant,
+    now: u64,
+    /// When the pending high-risk confirmation was asked (ms since `t0`).
+    pending_since: Option<u64>,
+    model_quiet: Option<Quiet>,
+    relook: Relooker,
+    relook_waiting: bool,
+    retry_gate: RetryGate,
+    /// Last event time (0 = no event yet); 180 s without an event clears the scene once.
+    last_active_ms: Option<u64>,
+    cleared: bool,
+    /// Look-back history: the last 8 entries within 2 hours.
+    pub past: Earlier,
+    /// Last sentence meant for the user (e.g. "已停止当前任务").
+    pub last_notice: Option<String>,
     pub stats: AgentStats,
 }
 
 impl Agent {
     pub fn new(runner: Box<dyn StepRunner>, budget: Budget, log: Option<Logger>) -> Self {
+        let cfg = SteadyConfig::default();
         Self {
             state: State::Idle,
             budget,
@@ -197,8 +243,28 @@ impl Agent {
             started: None,
             pending_confirm: None,
             queued: VecDeque::new(),
+            steady: cfg,
+            t0: Instant::now(),
+            now: 0,
+            pending_since: None,
+            model_quiet: None,
+            relook: Relooker::new(cfg),
+            relook_waiting: false,
+            retry_gate: RetryGate::new(&cfg),
+            last_active_ms: None,
+            cleared: false,
+            past: Earlier::new(&cfg),
+            last_notice: None,
             stats: AgentStats::default(),
         }
+    }
+
+    /// Load the `[steady]` settings; rebuilds the helpers that depend on them.
+    pub fn set_steady(&mut self, cfg: SteadyConfig) {
+        self.steady = cfg;
+        self.relook = Relooker::new(cfg);
+        self.retry_gate = RetryGate::new(&cfg);
+        self.past = Earlier::new(&cfg);
     }
 
     pub fn state(&self) -> State {
@@ -235,7 +301,11 @@ impl Agent {
     fn reset_task(&mut self) {
         self.started = None;
         self.pending_confirm = None;
+        self.pending_since = None;
         self.queued.clear();
+        self.model_quiet = None;
+        self.relook.clear();
+        self.relook_waiting = false;
     }
 
     /// Stop the current utterance: old-id events become invalid from here on.
@@ -244,6 +314,10 @@ impl Agent {
         self.current_id += 1;
         self.queued.clear();
         self.pending_confirm = None;
+        self.pending_since = None;
+        self.model_quiet = None;
+        self.relook.clear();
+        self.relook_waiting = false;
         self.runner.cancel();
         self.state = State::Idle;
         self.started = None;
@@ -260,6 +334,10 @@ impl Agent {
         self.stats.budget_stops += 1;
         self.queued.clear();
         self.pending_confirm = None;
+        self.pending_since = None;
+        self.model_quiet = None;
+        self.relook.clear();
+        self.relook_waiting = false;
         self.runner.cancel();
         self.state = State::BudgetExceeded;
         self.started = None;
@@ -320,6 +398,18 @@ impl Agent {
         if self.state == State::Executing {
             self.state = State::Planning;
         }
+        // A finished step schedules one automatic re-look 800 ms later (steady rule 2).
+        if matches!(outcome, StepOutcome::Done) && self.active() {
+            let at = self.relook.after_step(self.now);
+            self.relook_waiting = false;
+            self.log(
+                Channel::Operation,
+                &format!(
+                    "relook scheduled at={} delay_ms={} id={}",
+                    at, self.steady.relook_ms, self.current_id
+                ),
+            );
+        }
     }
 
     fn drain_queue(&mut self) {
@@ -331,8 +421,15 @@ impl Agent {
             if next.high_risk() {
                 self.stats.confirms_asked += 1;
                 self.pending_confirm = Some(next);
+                self.pending_since = Some(self.now);
                 self.state = State::ConfirmPending;
-                self.log(Channel::Operation, "confirm asked kind_high_risk=true");
+                self.log(
+                    Channel::Operation,
+                    &format!(
+                        "confirm asked kind_high_risk=true fresh_ms={} id={}",
+                        self.steady.confirm_fresh_ms, self.current_id
+                    ),
+                );
                 return;
             }
             self.run_step(next);
@@ -341,6 +438,160 @@ impl Agent {
 
     /// Feed one event. Pure state transition; no I/O besides the logger.
     pub fn handle(&mut self, ev: AgentEvent) {
+        let now = self.mono_ms();
+        self.handle_at(ev, now);
+    }
+
+    /// Like `handle`, with the caller's clock (milliseconds since the agent was created).
+    /// Every steady rule (confirm expiry, model quiet, re-look, idle clear) uses this time,
+    /// so tests can drive it with a fake clock instead of sleeping.
+    pub fn handle_at(&mut self, ev: AgentEvent, now_ms: u64) {
+        self.now = now_ms;
+        if !matches!(ev, AgentEvent::AudioLevel(_)) {
+            self.last_active_ms = Some(now_ms);
+            self.cleared = false;
+        }
+        self.apply(ev);
+        self.tick(now_ms);
+    }
+
+    fn mono_ms(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+
+    /// Advance the steady timers to `now_ms`: confirm expiry, model quiet, re-look, idle clear.
+    pub fn tick(&mut self, now_ms: u64) {
+        self.now = now_ms;
+        if self.active() && self.remaining_ms() == 0 {
+            self.budget_stop("time");
+        }
+        // 1) A pending high-risk confirmation older than 60 s is void.
+        if self.state == State::ConfirmPending {
+            if let Some(since) = self.pending_since {
+                if steady::confirm_expired(&self.steady, since, now_ms) {
+                    self.expire_confirm(now_ms);
+                }
+            }
+        }
+        // 2) Model quiet: 12 s without bytes (60 s while thinking) is a timeout.
+        if self.active() {
+            let expired = self.model_quiet.as_ref().is_some_and(|q| q.expired(now_ms));
+            if expired {
+                let thinking = self.model_quiet.as_ref().is_some_and(|q| q.thinking());
+                self.on_model_quiet(now_ms, thinking);
+            }
+        } else {
+            self.model_quiet = None;
+        }
+        // 3) The automatic re-look is due.
+        if self.relook.due(now_ms) && self.relook.take() {
+            self.stats.relooks += 1;
+            self.relook_waiting = true;
+            self.log(
+                Channel::Operation,
+                &format!(
+                    "relook due n={} delay_ms={} id={}",
+                    self.relook.looks, self.steady.relook_ms, self.current_id
+                ),
+            );
+        }
+        // 4) 180 s without any event clears the scene (once per idle stretch).
+        if let Some(last) = self.last_active_ms {
+            if !self.cleared && !self.active() && steady::idle_expired(&self.steady, last, now_ms) {
+                self.idle_clear(now_ms);
+            }
+        }
+    }
+
+    fn expire_confirm(&mut self, now_ms: u64) {
+        let age = self.pending_since.map_or(0, |s| now_ms.saturating_sub(s));
+        self.pending_confirm = None;
+        self.pending_since = None;
+        self.queued.clear();
+        self.state = State::Idle;
+        self.started = None;
+        self.stats.confirms_expired += 1;
+        self.log(
+            Channel::Operation,
+            &format!(
+                "confirm expired age_ms={} limit_ms={} id={}",
+                age, self.steady.confirm_fresh_ms, self.current_id
+            ),
+        );
+        self.last_notice = Some("确认已过期，这次没有执行".to_string());
+    }
+
+    fn on_model_quiet(&mut self, now_ms: u64, thinking: bool) {
+        self.stats.model_timeouts += 1;
+        self.log(
+            Channel::Ai,
+            &format!(
+                "model quiet timeout limit_ms={} thinking={} id={}",
+                if thinking { self.steady.quiet_think_ms } else { self.steady.quiet_ms },
+                thinking,
+                self.current_id
+            ),
+        );
+        if self.retry_gate.allow(now_ms) {
+            self.stats.retries += 1;
+            self.log(
+                Channel::Ai,
+                &format!(
+                    "retry scheduled count={} window_ms={} id={}",
+                    self.retry_gate.used_at(now_ms),
+                    self.steady.retry_window_ms,
+                    self.current_id
+                ),
+            );
+            // Start a fresh quiet window and wait for the model to resume.
+            self.model_quiet = Some(Quiet::with_limits(
+                now_ms,
+                self.steady.quiet_ms,
+                self.steady.quiet_think_ms,
+            ));
+        } else {
+            self.stats.retry_stops += 1;
+            self.last_notice = Some(format!("模型没有回应，{}", steady::STOP_TEXT));
+            self.log(
+                Channel::Ai,
+                &format!(
+                    "retry stop count={} window_ms={} id={}",
+                    self.retry_gate.used_at(now_ms),
+                    self.steady.retry_window_ms,
+                    self.current_id
+                ),
+            );
+            self.cancel_current("retry_limit");
+        }
+    }
+
+    fn idle_clear(&mut self, now_ms: u64) {
+        let inactive = self.last_active_ms.map_or(0, |l| now_ms.saturating_sub(l));
+        self.queued.clear();
+        self.pending_confirm = None;
+        self.pending_since = None;
+        self.model_quiet = None;
+        self.relook.clear();
+        self.relook_waiting = false;
+        self.current_id = 0;
+        self.state = State::Idle;
+        self.started = None;
+        self.cleared = true;
+        self.stats.idle_clears += 1;
+        // One line per idle stretch; the look-back history keeps its own 2 h limit.
+        self.log(
+            Channel::System,
+            &format!(
+                "idle clear inactive_ms={} limit_ms={} past={}",
+                inactive,
+                self.steady.idle_clear_ms,
+                self.past.len(now_ms)
+            ),
+        );
+    }
+
+    /// The original state transition (no timers); `handle` / `handle_at` wrap it.
+    fn apply(&mut self, ev: AgentEvent) {
         match ev {
             AgentEvent::Quit => {}
             AgentEvent::AudioLevel(_) => {}
@@ -357,6 +608,9 @@ impl Agent {
                 InputEvent::Takeover { .. } => {
                     if self.active() {
                         self.runner.cancel();
+                        self.model_quiet = None;
+                        self.relook.clear();
+                        self.relook_waiting = false;
                         self.state = State::Paused;
                         self.log(Channel::Operation, "paused takeover=true");
                     }
@@ -379,14 +633,38 @@ impl Agent {
                 self.started = Some(Instant::now());
                 self.state = State::Planning;
                 self.stats.utterances += 1;
+                // A new task: fresh retry window, fresh quiet watch, and it joins the look-back.
+                self.retry_gate.clear();
+                self.model_quiet = Some(Quiet::with_limits(
+                    self.now,
+                    self.steady.quiet_ms,
+                    self.steady.quiet_think_ms,
+                ));
+                self.past.push(self.now, text.clone());
                 self.log(
                     Channel::Operation,
-                    &format!("utterance start id={} chars={}", id, text.chars().count()),
+                    &format!(
+                        "utterance start id={} chars={} past={}",
+                        id,
+                        text.chars().count(),
+                        self.past.len(self.now)
+                    ),
                 );
             }
             AgentEvent::ModelDelta { id, .. } => {
                 if id == self.current_id && self.active() {
+                    if let Some(q) = &mut self.model_quiet {
+                        q.note(self.now, None);
+                    }
                     self.log(Channel::Ai, &format!("model delta id={}", id));
+                }
+            }
+            AgentEvent::ModelThink { id } => {
+                if id == self.current_id && self.active() {
+                    if let Some(q) = &mut self.model_quiet {
+                        q.note_think(self.now);
+                    }
+                    self.log(Channel::Ai, &format!("model think id={}", id));
                 }
             }
             AgentEvent::ModelStep { id, step } => {
@@ -397,6 +675,9 @@ impl Agent {
                         &format!("model step invalidated id={}", id),
                     );
                     return;
+                }
+                if let Some(q) = &mut self.model_quiet {
+                    q.note(self.now, None);
                 }
                 if self.remaining_ms() == 0 {
                     self.stats.steps_invalidated += 1;
@@ -423,6 +704,7 @@ impl Agent {
             }
             AgentEvent::ModelDone { id } => {
                 if id == self.current_id {
+                    self.model_quiet = None;
                     self.log(Channel::Ai, &format!("model done id={}", id));
                     if self.state == State::Planning {
                         self.state = State::Done;
@@ -433,6 +715,7 @@ impl Agent {
             AgentEvent::ModelError { id, message } => {
                 if id == self.current_id {
                     self.stats.errors += 1;
+                    self.model_quiet = None;
                     self.log(Channel::Ai, &format!("model error id={} msg={}", id, message));
                     self.state = State::Idle;
                     self.started = None;
@@ -443,11 +726,55 @@ impl Agent {
                     self.log(Channel::System, &format!("exec result id={} code={}", id, code));
                 }
             }
+            AgentEvent::RelookResult { id, still_wrong } => {
+                if id != self.current_id || !self.relook_waiting {
+                    return;
+                }
+                self.relook_waiting = false;
+                match self.relook.settle(still_wrong, self.now) {
+                    LookNext::Done => {
+                        self.log(
+                            Channel::Operation,
+                            &format!("relook done n={} wrong=false id={}", self.relook.looks, id),
+                        );
+                    }
+                    LookNext::LookAt(at) => {
+                        self.log(
+                            Channel::Operation,
+                            &format!(
+                                "relook again at={} n={} id={}",
+                                at,
+                                self.relook.looks + 1,
+                                id
+                            ),
+                        );
+                    }
+                    LookNext::HandOver => {
+                        self.stats.relook_handovers += 1;
+                        self.last_notice = Some("画面还是不对，需要你看一下".to_string());
+                        self.log(
+                            Channel::Operation,
+                            &format!(
+                                "relook handover n={} id={}",
+                                self.relook.looks, id
+                            ),
+                        );
+                    }
+                }
+            }
             AgentEvent::Confirm { id, approved } => {
                 if id != self.current_id || self.state != State::ConfirmPending {
                     return;
                 }
+                // Too late: the confirmation expired after 60 s, so it is void either way.
+                if let Some(since) = self.pending_since {
+                    if steady::confirm_expired(&self.steady, since, self.now) {
+                        self.expire_confirm(self.now);
+                        return;
+                    }
+                }
                 let step = self.pending_confirm.take();
+                self.pending_since = None;
                 if !approved {
                     self.stats.confirms_denied += 1;
                     self.log(Channel::Operation, "confirm denied");
@@ -474,34 +801,71 @@ impl Agent {
         false
     }
 
+    /// How long until the next steady deadline (ms), or None when nothing is scheduled.
+    /// The loop waits exactly this long, so there is still no fixed polling interval.
+    fn next_wait_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut wait: Option<u64> = None;
+        let mut add = |ms: u64| {
+            let ms = ms.max(1);
+            wait = Some(wait.map_or(ms, |w: u64| w.min(ms)));
+        };
+        if self.active() && self.started.is_some() {
+            add(self.remaining_ms());
+        }
+        if self.state == State::ConfirmPending {
+            if let Some(since) = self.pending_since {
+                add(self.steady.confirm_fresh_ms.saturating_sub(now_ms.saturating_sub(since)));
+            }
+        }
+        if self.active() {
+            if let Some(q) = &self.model_quiet {
+                add(q.remaining_ms(now_ms));
+            }
+        }
+        if let Some(at) = self.relook.next_at() {
+            add(at.saturating_sub(now_ms));
+        }
+        if let Some(last) = self.last_active_ms {
+            if !self.cleared && !self.active() {
+                add(self.steady.idle_clear_ms.saturating_sub(now_ms.saturating_sub(last)));
+            }
+        }
+        wait
+    }
+
     /// Drive the loop until `Quit` or the channel closes.
     ///
-    /// Idle = blocking recv (no timer, no wakeups). Active task = recv_timeout bounded by the
-    /// remaining budget so the deadline can fire; no fixed polling interval.
+    /// No fixed polling: the loop blocks on `recv()` when nothing is scheduled, and waits
+    /// exactly until the next rule deadline (budget, confirm expiry, model quiet, re-look,
+    /// idle clear) with `recv_timeout`.
     pub fn run(&mut self, rx: &Receiver<AgentEvent>) {
         loop {
-            let ev = if self.active() && self.started.is_some() {
-                let rem = self.remaining_ms().max(1);
-                match rx.recv_timeout(Duration::from_millis(rem)) {
+            let now = self.mono_ms();
+            let wait = self.next_wait_ms(now);
+            let ev = match wait {
+                Some(ms) => match rx.recv_timeout(Duration::from_millis(ms.max(1))) {
                     Ok(e) => e,
                     Err(RecvTimeoutError::Timeout) => {
-                        self.stats.timeouts += 1;
-                        self.check_deadline();
+                        if self.active() {
+                            self.stats.timeouts += 1;
+                        }
+                        let t = self.mono_ms();
+                        self.tick(t);
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match rx.recv() {
+                },
+                None => match rx.recv() {
                     Ok(e) => e,
                     Err(_) => break,
-                }
+                },
             };
             if matches!(ev, AgentEvent::Quit) {
                 break;
             }
             self.stats.wakeups += 1;
-            self.handle(ev);
+            let t = self.mono_ms();
+            self.handle_at(ev, t);
         }
     }
 }
@@ -948,5 +1312,208 @@ mod tests {
         assert!(cpu_ms <= 1000, "idle CPU too high: {} ms over 60 s", cpu_ms);
         assert_eq!(stats.wakeups, 0, "idle loop woke without a message");
         assert_eq!(stats.timeouts, 0, "idle loop armed a timer");
+    }
+
+    // ---------- T-032 主循环稳态（假时钟驱动，不 sleep） ----------
+
+    fn buffer_named(name: &str) -> (Logger, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "handeye_agent_test_{}_{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logger = Logger::init(&dir).expect("logger");
+        (logger, dir)
+    }
+
+    fn log_text(dir: &std::path::Path) -> String {
+        let mut out = String::new();
+        for f in ["system.log", "operation.log", "ai.log"] {
+            if let Ok(t) = std::fs::read_to_string(dir.join("logs").join(f)) {
+                out.push_str(&t);
+            }
+        }
+        out
+    }
+
+    fn count_line(text: &str, needle: &str) -> usize {
+        text.lines().filter(|l| l.contains(needle)).count()
+    }
+
+    #[test]
+    fn model_quiet_12s_and_think_60s_timeout_and_resume_3_of_3() {
+        let mut ok_timeout = 0;
+        let mut ok_resume = 0;
+        let mut ok_think = 0;
+        let mut ok_resume_step = 0;
+        for _trial in 0..3 {
+            let rec = Arc::new(Mutex::new(Record::default()));
+            let runner = RecordingRunner { rec: rec.clone(), delay_ms: 0 };
+            let mut agent = Agent::new(Box::new(runner), Budget::default(), None);
+            agent.handle_at(AgentEvent::Utterance { id: 1, text: "打开设置".to_string() }, 1_000);
+            // 12 s - 1 ms of silence: not a timeout yet.
+            agent.tick(1_000 + 11_999);
+            assert_eq!(agent.stats.model_timeouts, 0);
+            // 12 s: timeout recorded once, retry scheduled, task stays alive.
+            agent.tick(1_000 + 12_000);
+            if agent.stats.model_timeouts == 1 && agent.stats.retries == 1 && agent.active() {
+                ok_timeout += 1;
+            }
+            // The model resumes: the step still runs (task continues).
+            agent.handle_at(AgentEvent::ModelDelta { id: 1, text: "好的".to_string() }, 1_000 + 13_000);
+            if agent.stats.model_timeouts == 1 && agent.active() {
+                ok_resume += 1;
+            }
+            agent.handle_at(AgentEvent::ModelStep { id: 1, step: click("确定") }, 1_000 + 13_000);
+            if rec.lock().unwrap().steps.len() == 1 && agent.state() == State::Planning {
+                ok_resume_step += 1;
+            }
+
+            // Thinking: the quiet limit relaxes to 60 s.
+            let rec2 = Arc::new(Mutex::new(Record::default()));
+            let runner2 = RecordingRunner { rec: rec2, delay_ms: 0 };
+            let mut think_agent = Agent::new(Box::new(runner2), Budget::default(), None);
+            think_agent.handle_at(AgentEvent::Utterance { id: 1, text: "想清楚再点".to_string() }, 1_000);
+            think_agent.handle_at(AgentEvent::ModelThink { id: 1 }, 1_000);
+            think_agent.tick(1_000 + 59_999);
+            assert_eq!(think_agent.stats.model_timeouts, 0, "thinking must not time out at 60 s - 1");
+            think_agent.tick(1_000 + 60_000);
+            if think_agent.stats.model_timeouts == 1 {
+                ok_think += 1;
+            }
+        }
+        assert_eq!(ok_timeout, 3, "12 s silence → timeout 3/3");
+        assert_eq!(ok_resume, 3, "resume after timeout 3/3");
+        assert_eq!(ok_resume_step, 3, "resumed stream still executes 3/3");
+        assert_eq!(ok_think, 3, "thinking timeout at 60 s 3/3");
+    }
+
+    #[test]
+    fn confirm_expired_never_executes_5_of_5() {
+        let send_step = ActionStep::new(ActionKind::Send, TargetQuery::by_name("发送"), None);
+        let mut ok = 0;
+        for trial in 0..5u64 {
+            let t0 = 10_000 * (trial + 1);
+            // (a) The answer arrives too late → void, the step never runs.
+            let rec = Arc::new(Mutex::new(Record::default()));
+            let runner = RecordingRunner { rec: rec.clone(), delay_ms: 0 };
+            let mut agent = Agent::new(Box::new(runner), Budget::default(), None);
+            agent.handle_at(AgentEvent::Utterance { id: 1, text: "发送邮件".to_string() }, t0);
+            agent.handle_at(AgentEvent::ModelStep { id: 1, step: send_step.clone() }, t0 + 10);
+            assert_eq!(agent.state(), State::ConfirmPending);
+            agent.handle_at(AgentEvent::Confirm { id: 1, approved: true }, t0 + 10 + 60_000);
+            let a = rec.lock().unwrap().steps.is_empty()
+                && agent.stats.confirms_expired == 1
+                && agent.state() != State::ConfirmPending
+                && agent.last_notice.as_deref().unwrap_or("").contains("确认已过期");
+
+            // (b) No answer at all: a tick past 60 s voids it; a late "approved" cannot run it.
+            let rec2 = Arc::new(Mutex::new(Record::default()));
+            let runner2 = RecordingRunner { rec: rec2.clone(), delay_ms: 0 };
+            let mut agent2 = Agent::new(Box::new(runner2), Budget::default(), None);
+            agent2.handle_at(AgentEvent::Utterance { id: 1, text: "删除文件".to_string() }, t0);
+            agent2.handle_at(AgentEvent::ModelStep { id: 1, step: ActionStep::new(ActionKind::Delete, TargetQuery::by_name("删除"), None) }, t0 + 10);
+            agent2.tick(t0 + 10 + 59_999);
+            let still_pending = agent2.state() == State::ConfirmPending;
+            agent2.tick(t0 + 10 + 60_000);
+            agent2.handle_at(AgentEvent::Confirm { id: 1, approved: true }, t0 + 10 + 60_000);
+            let b = still_pending && rec2.lock().unwrap().steps.is_empty() && agent2.stats.confirms_expired == 1;
+            if a && b {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 5, "60 s confirm expiry 5/5");
+    }
+
+    #[test]
+    fn retry_limit_stops_task_and_tells_user() {
+        let (logger, dir) = buffer_named("retry_cap");
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let runner = RecordingRunner { rec, delay_ms: 0 };
+        let mut agent = Agent::new(Box::new(runner), Budget::default(), Some(logger));
+        agent.set_steady(SteadyConfig { quiet_ms: 100, quiet_think_ms: 100, ..SteadyConfig::default() });
+        agent.handle_at(AgentEvent::Utterance { id: 1, text: "开始".to_string() }, 0);
+        let mut now = 100;
+        for _ in 0..29 {
+            agent.tick(now);
+            now += 100;
+        }
+        assert_eq!(agent.stats.retries, 29);
+        assert_eq!(agent.stats.retry_stops, 0);
+        assert!(agent.active(), "29 retries must not stop the task");
+        agent.tick(now); // 30th retry inside the window is still allowed
+        assert_eq!(agent.stats.retries, 30);
+        assert!(agent.active());
+        now += 100;
+        agent.tick(now); // 31st is over the cap → stop + notice
+        assert_eq!(agent.stats.retry_stops, 1);
+        assert!(!agent.active(), "task must stop at the retry cap");
+        assert_eq!(agent.stats.retries, 30, "never more than 30 retries in the window");
+        let notice = agent.last_notice.clone().unwrap_or_default();
+        assert!(notice.contains("已停止当前任务"), "notice: {}", notice);
+        let text = log_text(&dir);
+        assert_eq!(count_line(&text, "retry stop"), 1);
+        assert_eq!(count_line(&text, "model quiet timeout"), 31);
+    }
+
+    #[test]
+    fn relook_after_step_then_handover_to_human_10_of_10() {
+        let mut ok = 0;
+        for _ in 0..10 {
+            let rec = Arc::new(Mutex::new(Record::default()));
+            let runner = RecordingRunner { rec: rec.clone(), delay_ms: 0 };
+            let mut agent = Agent::new(Box::new(runner), Budget::default(), None);
+            agent.handle_at(AgentEvent::Utterance { id: 1, text: "点确定".to_string() }, 0);
+            agent.handle_at(AgentEvent::ModelStep { id: 1, step: click("确定") }, 10);
+            assert_eq!(rec.lock().unwrap().steps.len(), 1);
+            // Not due before 800 ms; due at 10 + 800.
+            agent.tick(809);
+            assert_eq!(agent.stats.relooks, 0);
+            agent.tick(810);
+            assert_eq!(agent.stats.relooks, 1);
+            let mut at = 810;
+            let mut extra = 0;
+            loop {
+                agent.handle_at(AgentEvent::RelookResult { id: 1, still_wrong: true }, at);
+                if agent.stats.relook_handovers == 1 {
+                    break;
+                }
+                at += 800;
+                extra += 1;
+                assert!(extra <= 2, "more than 2 extra looks");
+                agent.tick(at);
+            }
+            let told = agent.last_notice.as_deref().unwrap_or("").contains("画面还是不对");
+            if agent.stats.relooks == 3 && extra == 2 && told {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 10, "800 ms re-look, at most 2 more, then hand over 10/10");
+    }
+
+    #[test]
+    fn idle_180s_clears_scene_once_and_logs_one_line() {
+        let (logger, dir) = buffer_named("idle_clear");
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let runner = RecordingRunner { rec, delay_ms: 0 };
+        let mut agent = Agent::new(Box::new(runner), Budget::default(), Some(logger));
+        agent.handle_at(AgentEvent::Utterance { id: 1, text: "打开设置".to_string() }, 1_000);
+        agent.handle_at(AgentEvent::ModelDone { id: 1 }, 1_100);
+        assert_eq!(agent.state(), State::Done);
+        agent.tick(1_100 + 179_999);
+        assert_eq!(agent.stats.idle_clears, 0);
+        agent.tick(1_100 + 180_000);
+        assert_eq!(agent.stats.idle_clears, 1);
+        assert_eq!(agent.state(), State::Idle);
+        // One clear and one log line per idle stretch, not more.
+        agent.tick(1_100 + 400_000);
+        agent.tick(1_100 + 900_000);
+        assert_eq!(agent.stats.idle_clears, 1);
+        let text = log_text(&dir);
+        assert_eq!(count_line(&text, "idle clear"), 1, "{}", text);
+        // The look-back entry (2 h / last 8) survives the idle clear.
+        assert_eq!(agent.past.len(1_100), 1);
+        assert_eq!(agent.past.get(1_100, 0).map(|(_, s)| s), Some("打开设置".to_string()));
     }
 }
