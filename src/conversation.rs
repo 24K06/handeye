@@ -39,8 +39,6 @@ pub const TAIL_WAIT: Duration = Duration::from_millis(2000);
 pub const AGAIN: Duration = Duration::from_millis(50);
 /// 读事件的轮询节拍（拿不到数据就转去处理命令）。
 pub const TICK: Duration = Duration::from_millis(1);
-/// 首次连接最多试几次才判定“不支持长连接”。
-pub const TRIES: usize = 2;
 /// 等首连结果的时长。
 pub const READY_WAIT: Duration = Duration::from_millis(2000);
 
@@ -163,30 +161,30 @@ impl Convo {
             model: model.to_string(),
             key: key.to_string(),
         });
-        let inner_io = inner.clone();
-        let url = ws_url.to_string();
-        LIVE_IO.fetch_add(1, Ordering::SeqCst);
-        let io = thread::spawn(move || {
-            io_loop(inner_io, url, rx);
-            LIVE_IO.fetch_sub(1, Ordering::SeqCst);
-        });
-        // 等首连有结论（连上或判定不支持）
-        {
-            let mut st = inner.state.lock().unwrap();
-            let deadline = Instant::now() + READY_WAIT;
-            while st.phase == Phase::Connecting {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
+        // 首连同步试一下（最多 READY_WAIT）：连上就起步长连接；连不上 / 超时就一次性的
+        let mut io = None;
+        match probe_connect(ws_url, key, READY_WAIT) {
+            Some(ws) => {
+                {
+                    let mut st = inner.state.lock().unwrap();
+                    st.phase = Phase::Line;
+                    st.connected = true;
                 }
-                let (g, _) = inner.cond.wait_timeout(st, left).unwrap();
-                st = g;
+                let inner_io = inner.clone();
+                let url = ws_url.to_string();
+                LIVE_IO.fetch_add(1, Ordering::SeqCst);
+                io = Some(thread::spawn(move || {
+                    io_loop(inner_io, url, rx, ws);
+                    LIVE_IO.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            None => {
+                let mut st = inner.state.lock().unwrap();
+                st.mode = Mode::Once;
+                st.phase = Phase::Once;
             }
         }
-        Convo {
-            inner,
-            io: Some(io),
-        }
+        Convo { inner, io }
     }
 
     /// 现在是什么模式。
@@ -534,6 +532,23 @@ fn open_ws(url: &str, key: &str) -> Result<Ws, String> {
     Ok(ws)
 }
 
+/// 同步试连（限时）：连上把连接交回来，连不上 / 超时给 None。
+fn probe_connect(url: &str, key: &str, wait: Duration) -> Option<Ws> {
+    let (tx, rx) = mpsc::channel::<Option<Ws>>();
+    let (u, k) = (url.to_string(), key.to_string());
+    let h = thread::spawn(move || {
+        let ws = open_ws(&u, &k).ok();
+        let _ = tx.send(ws);
+    });
+    match rx.recv_timeout(wait) {
+        Ok(got) => {
+            let _ = h.join();
+            got
+        }
+        Err(_) => None,
+    }
+}
+
 fn set_read_timeout(ws: &mut Ws, d: Option<Duration>) {
     match ws.get_mut() {
         MaybeTlsStream::Plain(s) => {
@@ -712,45 +727,10 @@ fn handle_text(inner: &Arc<Inner>, text: &str) {
     }
 }
 
-fn io_loop(inner: Arc<Inner>, ws_url: String, cmd_rx: Receiver<Cmd>) {
-    // 首次连接：试 TRIES 次，还是不行就判定不支持长连接，转一次性
-    let mut tries = 0usize;
-    let first: Ws = loop {
-        if is_closing(&inner) {
-            return;
-        }
-        match open_ws(&ws_url, &inner.key) {
-            Ok(mut w) => {
-                set_read_timeout(&mut w, Some(TICK));
-                break w;
-            }
-            Err(_) => {
-                tries += 1;
-                if tries >= TRIES {
-                    let mut st = inner.state.lock().unwrap();
-                    st.mode = Mode::Once;
-                    st.phase = Phase::Once;
-                    inner.cond.notify_all();
-                    drop(st);
-                    // 连接期间已经问出去的话，走一次性兜底
-                    if !inner.state.lock().unwrap().inflight.is_empty() {
-                        degrade_to_once(&inner);
-                    }
-                    return;
-                }
-                thread::sleep(AGAIN);
-            }
-        }
-    };
+fn io_loop(inner: Arc<Inner>, ws_url: String, cmd_rx: Receiver<Cmd>, first: Ws) {
+    let mut first = first;
+    set_read_timeout(&mut first, Some(TICK));
     let mut ws: Option<Ws> = Some(first);
-    {
-        let mut st = inner.state.lock().unwrap();
-        st.connected = true;
-        if st.phase == Phase::Connecting {
-            st.phase = Phase::Line;
-        }
-        inner.cond.notify_all();
-    }
 
     loop {
         if is_closing(&inner) {
