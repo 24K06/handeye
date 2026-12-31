@@ -21,6 +21,15 @@ max_ms = 120000
 base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
 model = \"qwen-vl-max\"
 api_key_env = \"HANDEYE_API_KEY\"
+
+[voice]
+hotkey = \"F8\"
+listen = \"hold\"
+
+[stt]
+base = \"https://api.openai.com/v1\"
+model = \"whisper-1\"
+api_key_env = \"HANDEYE_STT_API_KEY\"
 ";
 
 pub const GUIDE_TEXT: &str = "\
@@ -42,6 +51,11 @@ pub struct Settings {
     pub base: String,
     pub model: String,
     pub api_key_env: String,
+    pub hotkey: String,
+    pub listen: String,
+    pub stt_base: String,
+    pub stt_model: String,
+    pub stt_api_key_env: String,
 }
 
 impl Default for Settings {
@@ -52,6 +66,11 @@ impl Default for Settings {
             base: WireConfig::default().base,
             model: WireConfig::default().model,
             api_key_env: WireConfig::default().api_key_env,
+            hotkey: "F8".to_string(),
+            listen: "hold".to_string(),
+            stt_base: crate::transcriber::DEFAULT_STT_BASE.to_string(),
+            stt_model: crate::transcriber::DEFAULT_STT_MODEL.to_string(),
+            stt_api_key_env: crate::transcriber::DEFAULT_STT_KEY_ENV.to_string(),
         }
     }
 }
@@ -92,7 +111,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             });
         }
     };
-    let known_sections = ["budget", "model"];
+    let known_sections = ["budget", "model", "voice", "stt"];
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
         let l = raw.trim();
@@ -142,6 +161,41 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
                     note_issue(lineno, "model", k, "只能是环境变量名（字母数字下划线）", &mut issue);
                 } else {
                     s.api_key_env = unq.to_string();
+                }
+            }
+            ("voice", "hotkey") => {
+                if crate::listener::HotkeySpec::parse(unq).is_ok() {
+                    s.hotkey = unq.to_string();
+                } else {
+                    note_issue(lineno, "voice", k, "快捷键写法不对（如 F8 / RCtrl / Mouse4 / F8+Ctrl）", &mut issue);
+                }
+            }
+            ("voice", "listen") => {
+                if unq == "hold" || unq == "always" {
+                    s.listen = unq.to_string();
+                } else {
+                    note_issue(lineno, "voice", k, "只能是 hold（按住说话）或 always（持续聆听）", &mut issue);
+                }
+            }
+            ("stt", "base") => {
+                if unq.starts_with("http://") || unq.starts_with("https://") {
+                    s.stt_base = unq.to_string();
+                } else {
+                    note_issue(lineno, "stt", k, "必须以 http:// 或 https:// 开头", &mut issue);
+                }
+            }
+            ("stt", "model") => {
+                if unq.is_empty() {
+                    note_issue(lineno, "stt", k, "不能为空", &mut issue);
+                } else {
+                    s.stt_model = unq.to_string();
+                }
+            }
+            ("stt", "api_key_env") => {
+                if unq.is_empty() || !unq.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    note_issue(lineno, "stt", k, "只能是环境变量名（字母数字下划线）", &mut issue);
+                } else {
+                    s.stt_api_key_env = unq.to_string();
                 }
             }
             _ => note_issue(lineno, &section, k, "未知配置项", &mut issue),
@@ -355,9 +409,10 @@ pub fn apply_settings_json(root: &Path, j: &crate::wire::Json) -> String {
         Some(e) if !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => e,
         _ => return reply(false, "[model].api_key_env 只能是环境变量名（字母数字下划线）"),
     };
+    let (old, _) = load_settings_checked(root);
     let text = format!(
-        "# HandEye settings（可改，重启生效）\n[budget]\nmax_steps = {}\nmax_ms = {}\n\n[model]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n",
-        max_steps, max_ms, base, model, api_key_env
+        "# HandEye settings（可改，重启生效）\n[budget]\nmax_steps = {}\nmax_ms = {}\n\n[model]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n\n[voice]\nhotkey = \"{}\"\nlisten = \"{}\"\n\n[stt]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n",
+        max_steps, max_ms, base, model, api_key_env, old.hotkey, old.listen, old.stt_base, old.stt_model, old.stt_api_key_env
     );
     let path = root.join("settings.toml");
     if let Ok(old) = fs::read_to_string(&path) {

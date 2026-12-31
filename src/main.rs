@@ -6,14 +6,18 @@ mod executor;
 mod fault;
 mod gate;
 mod input_hook;
+mod listener;
 mod logging;
 mod mic;
 mod overlay;
 mod png;
 mod pointer_lease;
+mod phrases;
+mod push_to_talk;
 mod settings;
 mod settings_window;
 mod snapshot;
+mod transcriber;
 mod uia;
 mod wire;
 
