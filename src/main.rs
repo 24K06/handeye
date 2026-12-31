@@ -4,6 +4,7 @@ mod annotate_window;
 mod ball;
 mod capture;
 mod chord;
+mod conversation;
 mod crash;
 mod crops;
 mod executor;

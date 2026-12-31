@@ -31,6 +31,7 @@ windows = { version = "0.101.0", features = [
 ] }
 
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 webview2-com = "0.39.1"
 windows62 = { package = "windows", version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }
 
