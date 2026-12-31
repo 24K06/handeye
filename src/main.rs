@@ -4,6 +4,7 @@ mod capture;
 mod crash;
 mod executor;
 mod fault;
+mod frame;
 mod gate;
 mod input_hook;
 mod listener;

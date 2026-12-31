@@ -23,6 +23,8 @@ jobs:
         run: cargo test -- --test-threads=1
       - name: cargo build release
         run: cargo build --release
+      - name: frame scale+diff p95 in release (<= 8 ms)
+        run: cargo test --release -- --test-threads=1 --exact frame::tests::scale_and_diff_p95_under_8ms --nocapture
       - name: package size check (<= 10 MB)
         shell: pwsh
         run: |
