@@ -418,7 +418,7 @@ fn msg_reply(text: &str) -> Json {
     ])
 }
 
-fn body_first(model: &str, text: &str, lane: &str) -> String {
+pub fn body_first(model: &str, text: &str, lane: &str) -> String {
     obj(vec![
         ("type", s("response.create")),
         ("model", s(model)),
@@ -428,7 +428,7 @@ fn body_first(model: &str, text: &str, lane: &str) -> String {
     .render()
 }
 
-fn body_next(model: &str, prev: &str, text: &str, lane: &str) -> String {
+pub fn body_next(model: &str, prev: &str, text: &str, lane: &str) -> String {
     obj(vec![
         ("type", s("response.create")),
         ("model", s(model)),

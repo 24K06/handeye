@@ -808,13 +808,95 @@ impl Transport for CurlTransport {
         std::fs::create_dir_all(&dir).map_err(|e| format!("tempdir {e}"))?;
         let body_path = dir.join("body.json");
         std::fs::write(&body_path, body).map_err(|e| format!("write body {e}"))?;
-        let cfg = format!(
+        let mut cfg = format!(
             "url = {:?}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = {:?}\ndata-binary = \"@{}\"\nmax-time = {}\n",
             self.endpoint,
             format!("Authorization: Bearer {}", self.api_key),
             body_path.display().to_string().replace('\\', "\\\\"),
             self.timeout_secs
         );
+        // T-042：代理设置（系统 / 直连 / 固定代理；本地地址直连）
+        cfg.push_str(&crate::proxy::curl_for(&self.endpoint));
+        let mut child = Command::new("curl")
+            .args(["-sS", "-N", "-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn curl {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let mut stdout = child.stdout.take().ok_or("no stdout")?;
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let s = String::from_utf8_lossy(&buf[..n]);
+                    on_chunk(&s);
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!("read {e}"));
+                }
+            }
+        }
+        let status = child.wait().map_err(|e| format!("wait {e}"))?;
+        let mut err = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut err);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if !status.success() {
+            return Err(format!("curl exit {:?}", status.code()));
+        }
+        Ok(())
+    }
+}
+
+/// T-042：三家协议的流式请求（curl）。Responses / Chat 用 `Authorization: Bearer`；
+/// Messages 用 `x-api-key` + `anthropic-version`；同样走 proxy 设置（`proxy::curl_for`）。
+pub struct ProtoCurl {
+    pub endpoint: String,
+    pub api: crate::proto::Api,
+    pub api_key: String,
+    pub timeout_secs: u64,
+}
+
+impl ProtoCurl {
+    pub fn stream(&mut self, body: &str, on_chunk: &mut dyn FnMut(&str)) -> Result<(), String> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("handeye_proto_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("tempdir {e}"))?;
+        let body_path = dir.join("body.json");
+        std::fs::write(&body_path, body).map_err(|e| format!("write body {e}"))?;
+        let mut cfg = format!(
+            "url = {:?}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n",
+            self.endpoint
+        );
+        match self.api {
+            crate::proto::Api::Messages => {
+                cfg.push_str(&format!(
+                    "header = {:?}\nheader = \"anthropic-version: 2023-06-01\"\n",
+                    format!("x-api-key: {}", self.api_key)
+                ));
+            }
+            _ => {
+                cfg.push_str(&format!(
+                    "header = {:?}\n",
+                    format!("Authorization: Bearer {}", self.api_key)
+                ));
+            }
+        }
+        cfg.push_str(&format!(
+            "data-binary = \"@{}\"\nmax-time = {}\n",
+            body_path.display().to_string().replace('\\', "\\\\"),
+            self.timeout_secs
+        ));
+        cfg.push_str(&crate::proxy::curl_for(&self.endpoint));
         let mut child = Command::new("curl")
             .args(["-sS", "-N", "-K", "-"])
             .stdin(Stdio::piped())

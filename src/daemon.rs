@@ -702,7 +702,7 @@ pub mod win {
     use crate::agent::{Agent, AgentEvent, Budget, State, StepOutcome, StepRunner};
     use crate::app::WorkerRun;
     use crate::overlay::{UiAction, UiShared};
-    use crate::wire::{ActionStep, WireConfig};
+    use crate::wire::ActionStep;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -775,6 +775,50 @@ pub mod win {
     }
 
     /// 一句新话：取当前画面 + 主提示词，流式请求模型，把每一步送进 Agent。
+    /// T-042：复杂指令先想一句（另问一次模型，不带图，只收一句；失败就当作没想）。
+    fn ask_plan(s: &crate::settings::Settings, key: &str) -> Option<String> {
+        let api = crate::chain::api_for(&s.service_api, &s.base);
+        let mut q = crate::proto::Question::new(
+            &s.model,
+            "先用一句话说明你打算怎么做（只回一句，不要写动作步骤）",
+            "",
+        );
+        q.system = "你是桌面操作助手。先用一句话说明你打算怎么做，只回一句话，不要写任何动作 JSON。".to_string();
+        q.with_tools = false;
+        let body = q.body(api, &crate::proto::Manner::new(api));
+        let mut reader = crate::proto::Reader::new(api);
+        let mut text = String::new();
+        let mut t = crate::wire::ProtoCurl {
+            endpoint: crate::proto::endpoint(&s.base, api),
+            api,
+            api_key: key.to_string(),
+            timeout_secs: 20,
+        };
+        let res = t.stream(&body, &mut |chunk| {
+            for ev in reader.feed(chunk.as_bytes()) {
+                if let crate::proto::Ev::Text(x) = ev {
+                    text.push_str(&x);
+                }
+            }
+        });
+        if res.is_err() {
+            return None;
+        }
+        for ev in reader.finish() {
+            if let crate::proto::Ev::Text(x) = ev {
+                text.push_str(&x);
+            }
+        }
+        let hint = crate::forethought::clip(&text);
+        if hint.is_empty() {
+            None
+        } else {
+            Some(hint)
+        }
+    }
+
+    /// T-042：一句新话 → 预算闸门 → 记忆偏好 → 先想一步 → 三家协议按设置选 → 流式解码（对象闭合才出步）
+    /// → 400 点名可选参数就去掉重发一次 → 台账每次任务 1 条。
     fn ask_model(
         root: PathBuf,
         s: crate::settings::Settings,
@@ -785,45 +829,173 @@ pub mod win {
         std::thread::Builder::new()
             .name(format!("handeye-model-{}", id))
             .spawn(move || {
-                let mut senser = crate::snapshot::Senser::new(crate::snapshot::SenseConfig::default());
+                let log = Logger::init(&root).ok();
+                let note = |m: String| {
+                    if let Some(l) = &log {
+                        let _ = l.log(Channel::Ai, &m);
+                    }
+                };
+                // 1) 预算闸门：超预算拒发，把原因告诉用户（T-042）
+                let data = root.join("data");
+                let ledger = crate::ledger::Ledger::open(
+                    &data.join("costs.jsonl"),
+                    s.spend_limit_usd,
+                );
+                if let Err(msg) = crate::chain::budget_ok(&ledger) {
+                    note(format!("budget denied {}", msg));
+                    let _ = tx.send(AgentEvent::ModelError {
+                        id,
+                        message: msg,
+                    });
+                    return;
+                }
+                // 2) Key（环境变量，运行期读；不写日志）
+                let key = match std::env::var(&s.api_key_env)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(k) => k,
+                    None => {
+                        let msg = format!("未配置模型 Key（环境变量 {}）", s.api_key_env);
+                        note(format!("model key missing env={}", s.api_key_env));
+                        let _ = tx.send(AgentEvent::ModelError { id, message: msg });
+                        return;
+                    }
+                };
+                // 3) 记忆偏好（只从用户原话学；2000 字裁剪在 Memory 里）
+                let mem = crate::memory::Memory::at(&data, None);
+                let prefs = mem.preferences();
+                // 4) 当前画面：窗口摘要 + 截图
+                let mut senser =
+                    crate::snapshot::Senser::new(crate::snapshot::SenseConfig::default());
                 let snap = senser.collect();
                 let summary = snap.summary();
-                let image = snap
-                    .frame
-                    .as_ref()
-                    .map(|f| crate::png::base64(&crate::png::encode_bgra(f.width, f.height, &f.bgra)));
-                let cfg = WireConfig {
-                    base: s.base.clone(),
-                    model: s.model.clone(),
-                    api_key_env: s.api_key_env.clone(),
-                    timeout_secs: 60,
+                let image = snap.frame.as_ref().map(|f| {
+                    crate::png::base64(&crate::png::encode_bgra(f.width, f.height, &f.bgra))
+                });
+                // 5) 提示词（分场景读盘）+ 先想一步
+                let loaded = crate::prompts::load(&root);
+                let prompts = loaded.prompts;
+                let plan = if crate::forethought::need_plan(&utterance) {
+                    ask_plan(&s, &key)
+                } else {
+                    None
                 };
-                let prompt = crate::settings::load_prompt(&root);
-                let body = crate::wire::build_request_body_with(
-                    &cfg,
+                if let Some(p) = &plan {
+                    note(format!("plan chars={}", p.chars().count()));
+                }
+                let mut ask = crate::chain::prepare(
+                    &s.base,
+                    &s.model,
+                    &s.service_api,
+                    &prompts,
+                    &prefs,
+                    plan.as_deref(),
                     &utterance,
                     &summary,
                     image.as_deref(),
-                    &prompt,
                 );
-                let result: Result<(), String> = match cfg.api_key() {
-                    Some(key) => {
-                        let mut t = crate::wire::CurlTransport {
-                            endpoint: cfg.endpoint(),
-                            api_key: key,
-                            timeout_secs: cfg.timeout_secs,
-                        };
-                        crate::run_stream(&mut t, &body, &tx, id)
+                // 6) 发请求：超时重试 3 次（已出步不重发）；400 点名可选参数去掉重发一次；
+                //    流式对象闭合才出步，半截不误执行。
+                let sent_steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let sent_c = sent_steps.clone();
+                let mut body_chars = 0usize;
+                let mut answer_chars = 0usize;
+                let res = crate::chain::stream_with_retry(
+                    3,
+                    &mut |m| note(m.to_string()),
+                    &mut || sent_steps.load(std::sync::atomic::Ordering::Relaxed),
+                    || -> Result<(), String> {
+                        let mut attempt = 0u32;
+                        loop {
+                            let body = ask.body();
+                            body_chars = body.chars().count();
+                            let mut feed = crate::chain::Feed::new(ask.api);
+                            let mut t = crate::wire::ProtoCurl {
+                                endpoint: ask.endpoint.clone(),
+                                api: ask.api,
+                                api_key: key.clone(),
+                                timeout_secs: 60,
+                            };
+                            let run = t.stream(&body, &mut |chunk| {
+                                for step in feed.chunk(chunk.as_bytes()) {
+                                    sent_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let _ = tx.send(AgentEvent::ModelStep { id, step });
+                                }
+                            });
+                            for step in feed.finish() {
+                                sent_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let _ = tx.send(AgentEvent::ModelStep { id, step });
+                            }
+                            let err = feed.error();
+                            answer_chars = feed.text().chars().count();
+                            if let Some(e) = &err {
+                                if attempt == 0
+                                    && sent_c.load(std::sync::atomic::Ordering::Relaxed) == 0
+                                {
+                                    if let Some(dropped) = ask.retry_without(e) {
+                                        note(format!(
+                                            "ask api={} status=400 dropped={} action=retry-without",
+                                            ask.api.key(),
+                                            dropped.join(",")
+                                        ));
+                                        attempt += 1;
+                                        continue;
+                                    }
+                                }
+                                let safe = crate::proto::redact(e, Some(&key));
+                                note(format!("model error api={} error={}", ask.api.key(), safe));
+                                let _ = tx.send(AgentEvent::ModelError {
+                                    id,
+                                    message: e.clone(),
+                                });
+                                return Ok(());
+                            }
+                            match run {
+                                Ok(()) => {
+                                    note(format!(
+                                        "model done api={} text_chars={}",
+                                        ask.api.key(),
+                                        answer_chars
+                                    ));
+                                    let _ = tx.send(AgentEvent::ModelDone { id });
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    let safe = crate::proto::redact(&e, Some(&key));
+                                    // 超时且还没出步：交给外层重试，这一轮不先报 ModelError
+                                    if crate::chain::is_timeout(&safe)
+                                        && sent_c.load(std::sync::atomic::Ordering::Relaxed) == 0
+                                    {
+                                        return Err(safe);
+                                    }
+                                    note(format!("model transport error {}", safe));
+                                    let _ = tx.send(AgentEvent::ModelError {
+                                        id,
+                                        message: safe.clone(),
+                                    });
+                                    return Err(safe);
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Err(e) = res {
+                    // 外层放弃（超时重试耗尽 / 已出步后超时）：只补一次人话错误
+                    if crate::chain::is_timeout(&e) {
+                        let safe = crate::proto::redact(&e, Some(&key));
+                        note(format!("model transport error {}", safe));
+                        let _ = tx.send(AgentEvent::ModelError {
+                            id,
+                            message: safe,
+                        });
                     }
-                    None => Err(format!("no_api_key env={}", cfg.api_key_env)),
-                };
-                match result {
-                    Ok(()) => {
-                        let _ = tx.send(AgentEvent::ModelDone { id });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AgentEvent::ModelError { id, message: e });
-                    }
+                }
+                // 7) 台账：每次任务 1 条（按字数估 token）；超预算拒记并在日志写明
+                match crate::chain::record_task(&ledger, &s.model, "model", body_chars, answer_chars) {
+                    Ok(usd) => note(format!("ledger record purpose=model usd={:.6}", usd)),
+                    Err(msg) => note(format!("ledger refused {}", msg)),
                 }
             })
             .ok();
@@ -1003,6 +1175,10 @@ pub mod win {
     ) {
         let log = Logger::init(&root).ok();
         let s = crate::settings::load_settings(&root);
+        // T-042：代理设置（系统 / 直连 / 固定代理）一读设置就生效
+        if let Ok(m) = crate::proxy::parse(&s.proxy) {
+            crate::proxy::set_mode(m);
+        }
         let mut core = Daemon::new(Logger::init(&root).ok());
 
         // 计时原点：之前已经发生过的事（上一代在忙）用 0 传给纯逻辑层即可

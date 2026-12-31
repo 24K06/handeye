@@ -6,6 +6,7 @@ mod annotate_window;
 mod ball;
 mod bench;
 mod capture;
+mod chain;
 mod chord;
 mod conversation;
 mod crash;
