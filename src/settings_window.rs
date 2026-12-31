@@ -110,6 +110,8 @@ fn serve(root: &Path) {
     html = html.replace("{{base}}", &html_escape(&s.base));
     html = html.replace("{{model}}", &html_escape(&s.model));
     html = html.replace("{{api_key_env}}", &html_escape(&s.api_key_env));
+    html = html.replace("{{version}}", crate::update::CURRENT_DISPLAY);
+    html = html.replace("{{build}}", &crate::update::CURRENT_BUILD.to_string());
     unsafe {
         if let Ok(rect) = client_rect(hwnd) {
             let _ = controller.SetBounds(OldRect {
@@ -134,7 +136,14 @@ fn serve(root: &Path) {
                 args.WebMessageAsJson(&mut text)?;
                 let raw = take_pwstr(text);
                 let reply = match crate::wire::Json::parse(&raw) {
-                    Ok(j) => settings::apply_settings_json(&root_for_msg, &j),
+                    Ok(j) => {
+                        let cmd = j.get("cmd").and_then(|v| v.as_str()).unwrap_or("save").to_string();
+                        match cmd.as_str() {
+                            "check_update" => crate::update::ui_check(&root_for_msg),
+                            "install_update" => crate::update::ui_install(&root_for_msg),
+                            _ => settings::apply_settings_json(&root_for_msg, &j),
+                        }
+                    }
                     Err(_) => "{\"ok\":false,\"message\":\"消息格式不对\"}".to_string(),
                 };
                 let reply_c = CoTaskMemPWSTR::from(reply.as_str());

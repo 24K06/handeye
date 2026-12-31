@@ -19,9 +19,17 @@ small{color:#6b7280}
 <small>只填环境变量名，不要填 Key 本身。</small>
 <div><button id="save">保存</button></div>
 <div id="msg"></div>
+<hr style="border:0;border-top:1px solid #e5e7eb;margin:18px 0">
+<small>当前版本 {{version}}（内部号 {{build}}）。更新读发布仓的清单，只收正式签名单包。</small>
+<div><button id="check_update" style="background:#059669">检查更新</button>
+<button id="install_update" style="background:#6b7280;display:none">下载并安装</button></div>
+<div id="umsg"></div>
 <script>
 const $ = id => document.getElementById(id);
 const post = window.chrome && window.chrome.webview ? (m) => window.chrome.webview.postMessage(m) : (m) => console.log(m);
+const umsg = (ok, text) => { const m = $('umsg'); m.textContent = text || ''; m.style.color = ok ? '#16a34a' : '#dc2626'; };
+document.getElementById('check_update').onclick = () => { umsg(true, '检查中…'); post({cmd:'check_update'}); };
+document.getElementById('install_update').onclick = () => { umsg(true, '下载并校验中，请稍候…'); post({cmd:'install_update'}); };
 document.getElementById('save').onclick = () => {
   const msg = $('msg'); msg.className = '';
   post({cmd:'save', max_steps:Number($('max_steps').value), max_ms:Number($('max_ms').value),
@@ -31,6 +39,8 @@ if (window.chrome && window.chrome.webview) {
   window.chrome.webview.addEventListener('message', e => {
     const d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
     const msg = $('msg'); msg.textContent = d.message || ''; msg.className = d.ok ? '' : 'err';
+    if (d.message) umsg(d.ok, d.message);
+    if (/发现新版/.test(d.message || '')) document.getElementById('install_update').style.display = 'inline-block';
   });
 }
 </script></body></html>

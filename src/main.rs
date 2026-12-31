@@ -20,6 +20,7 @@ mod settings_window;
 mod snapshot;
 mod transcriber;
 mod uia;
+mod update;
 mod usage;
 mod wire;
 
@@ -890,6 +891,102 @@ fn cmd_secret(root: &Path, args: &[String]) -> i32 {
     }
 }
 
+fn cmd_update(root: &Path, args: &[String]) -> i32 {
+    let logger = Logger::init(root).ok();
+    match args.first().map(|s| s.as_str()).unwrap_or("") {
+        "check" => {
+            let url = env::var("HANDEYE_UPDATE_URL").unwrap_or_else(|_| update::DEFAULT_MANIFEST_URL.to_string());
+            let mut f = update::CurlFetcher { timeout_secs: 20 };
+            match update::check(&mut f, &url, update::CURRENT_BUILD) {
+                Ok(update::Check::UpToDate) => {
+                    if let Some(l) = &logger {
+                        let _ = l.log(Channel::System, &format!("update check up_to_date build={}", update::CURRENT_BUILD));
+                    }
+                    println!("UPDATE up_to_date display={} build={}", update::CURRENT_DISPLAY, update::CURRENT_BUILD);
+                    0
+                }
+                Ok(update::Check::Available(m)) => {
+                    if let Some(l) = &logger {
+                        let _ = l.log(Channel::System, &format!("update check available build={}", m.build));
+                    }
+                    println!(
+                        "UPDATE available version={} build={} size={} notes={}",
+                        m.version, m.build, m.size, m.notes.replace('\n', " ")
+                    );
+                    0
+                }
+                Err(e) => {
+                    if let Some(l) = &logger {
+                        let _ = l.log(Channel::System, "update check failed");
+                    }
+                    println!("UPDATE_FAIL {}", e);
+                    1
+                }
+            }
+        }
+        "download" => {
+            let url = env::var("HANDEYE_UPDATE_URL").unwrap_or_else(|_| update::DEFAULT_MANIFEST_URL.to_string());
+            let mut f = update::CurlFetcher { timeout_secs: 120 };
+            let m = match update::check(&mut f, &url, update::CURRENT_BUILD) {
+                Ok(update::Check::Available(m)) => m,
+                Ok(update::Check::UpToDate) => {
+                    println!("UPDATE up_to_date");
+                    return 0;
+                }
+                Err(e) => {
+                    println!("UPDATE_FAIL {}", e);
+                    return 1;
+                }
+            };
+            let dir = root.join("updates");
+            match update::download(&mut f, &m, &dir) {
+                Ok(p) => {
+                    println!("UPDATE_DOWNLOADED path={} size={} sha256={}", p.display(), m.size, m.sha256);
+                    0
+                }
+                Err(e) => {
+                    println!("UPDATE_FAIL {}", e);
+                    1
+                }
+            }
+        }
+        "apply" => match update::parse_apply_args(&args[1..]) {
+            Err(e) => {
+                println!("UPDATE_FAIL {}", e);
+                2
+            }
+            Ok((to, wait)) => {
+                let me = match env::current_exe() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        println!("UPDATE_FAIL {}", e);
+                        return 1;
+                    }
+                };
+                match update::run_apply(&me, &to, wait) {
+                    Ok(()) => {
+                        if let Some(l) = &logger {
+                            let _ = l.log(Channel::System, "update applied");
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        if let Some(l) = &logger {
+                            let _ = l.log(Channel::System, "update apply failed");
+                        }
+                        println!("UPDATE_FAIL {}", e);
+                        1
+                    }
+                }
+            }
+        },
+        _ => {
+            println!("usage: handeye update check|download|apply --to <exe> --wait <pid>");
+            2
+        }
+    }
+}
+
 fn cmd_usage(root: &Path, args: &[String]) -> i32 {
     match args.first().map(|s| s.as_str()).unwrap_or("") {
         "prune" => {
@@ -1049,6 +1146,7 @@ fn main() {
         "secret" => std::process::exit(cmd_secret(&root, &args[2..])),
         "idle" => std::process::exit(cmd_idle(&root, &args[2..])),
         "usage" => std::process::exit(cmd_usage(&root, &args[2..])),
+        "update" => std::process::exit(cmd_update(&root, &args[2..])),
         _ => {}
     }
     report_settings_issue(&root);
