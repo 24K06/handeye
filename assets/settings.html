@@ -28,8 +28,9 @@ small{color:#6b7280}
 const $ = id => document.getElementById(id);
 const post = window.chrome && window.chrome.webview ? (m) => window.chrome.webview.postMessage(m) : (m) => console.log(m);
 const umsg = (ok, text) => { const m = $('umsg'); m.textContent = text || ''; m.style.color = ok ? '#16a34a' : '#dc2626'; };
-document.getElementById('check_update').onclick = () => { umsg(true, '检查中…'); post({cmd:'check_update'}); };
-document.getElementById('install_update').onclick = () => { umsg(true, '下载并校验中，请稍候…'); post({cmd:'install_update'}); };
+let ask = '';
+document.getElementById('check_update').onclick = () => { ask = 'check_update'; umsg(true, '检查中…'); post({cmd:'check_update'}); };
+document.getElementById('install_update').onclick = () => { ask = 'install_update'; umsg(true, '下载并校验中，请稍候…'); post({cmd:'install_update'}); };
 document.getElementById('save').onclick = () => {
   const msg = $('msg'); msg.className = '';
   post({cmd:'save', max_steps:Number($('max_steps').value), max_ms:Number($('max_ms').value),
@@ -38,9 +39,8 @@ document.getElementById('save').onclick = () => {
 if (window.chrome && window.chrome.webview) {
   window.chrome.webview.addEventListener('message', e => {
     const d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
-    const msg = $('msg'); msg.textContent = d.message || ''; msg.className = d.ok ? '' : 'err';
-    if (d.message) umsg(d.ok, d.message);
-    if (/发现新版/.test(d.message || '')) document.getElementById('install_update').style.display = 'inline-block';
+    if (ask) { umsg(d.ok, d.message); if (/发现新版/.test(d.message || '')) document.getElementById('install_update').style.display = 'inline-block'; if (ask === 'install_update') ask = ''; }
+    else { const msg = $('msg'); msg.textContent = d.message || ''; msg.className = d.ok ? '' : 'err'; }
   });
 }
 </script></body></html>

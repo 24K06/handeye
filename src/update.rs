@@ -761,7 +761,9 @@ mod tests {
     fn apply_args_round_trip() {
         let to = PathBuf::from(r"C:\Users\x\HandEye\handeye.exe");
         let args = apply_args(&to, 4321);
-        let (t, w) = parse_apply_args(&args[1..]).unwrap();
+        assert_eq!(args[0], "update");
+        assert_eq!(args[1], "apply");
+        let (t, w) = parse_apply_args(&args[2..]).unwrap();
         assert_eq!(t, to);
         assert_eq!(w, 4321);
         assert!(parse_apply_args(&["--to".to_string()]).is_err());
