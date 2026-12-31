@@ -367,7 +367,16 @@ def flow(p, dry, notes, disp, build):
     return 0
 
 
+def _utf8_stdout():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv=None):
+    _utf8_stdout()
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--publish", action="store_true")
