@@ -84,6 +84,27 @@ pub enum InputEvent {
     Stop { reason: StopReason, at: Instant },
 }
 
+/// 悬浮球与状态条是点击穿透的（窗口带 WS_EX_TRANSPARENT），点击会落到下层窗口；
+/// 为了球上的按钮（停止 / 确认 / 取消）和点球打字仍然能用，鼠标钩子顺手把「用户点了屏幕哪一点」
+/// 交给这个回调（参数：是否右键, 屏幕 x, 屏幕 y）。它只观察、不吞事件。
+pub type UiClickSink = Arc<dyn Fn(bool, i32, i32) + Send + Sync>;
+
+static UI_CLICK: Mutex<Option<UiClickSink>> = Mutex::new(None);
+
+/// 注册 / 取消悬浮球点击回调（overlay::spawn 注册，quit 时清掉）。
+pub fn set_ui_click_sink(sink: Option<UiClickSink>) {
+    if let Ok(mut g) = UI_CLICK.lock() {
+        *g = sink;
+    }
+}
+
+fn ui_click(right: bool, x: i32, y: i32) {
+    let sink = UI_CLICK.lock().ok().and_then(|g| g.clone());
+    if let Some(f) = sink {
+        f(right, x, y);
+    }
+}
+
 /// Where the executor gets its input events from. The real hook and test channels both feed this.
 pub trait InputFeed: Send {
     fn poll(&mut self) -> Vec<InputEvent>;
@@ -314,6 +335,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 .on_mouse_move((info.pt.x, info.pt.y), cursor, ours, now)
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            if !ours && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+                // 只观察：点击照样落到下层窗口（球是点击穿透的）。
+                ui_click(msg == WM_RBUTTONDOWN, info.pt.x, info.pt.y);
+            }
             shared.core.lock().unwrap().on_mouse_button(ours, false, now)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => shared.core.lock().unwrap().on_mouse_button(ours, true, now),

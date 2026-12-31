@@ -50,6 +50,48 @@ impl BallState {
             BallState::Done => [22, 163, 74],
         }
     }
+
+    /// 画面上的小图标姿态（纯数据，绘制层按它选形状）。
+    pub fn pose(self) -> &'static str {
+        match self {
+            BallState::Idle => "rest",
+            BallState::Listening => "hear",
+            BallState::Executing => "work",
+            BallState::ConfirmPending => "ask",
+            BallState::Done => "ok",
+        }
+    }
+
+    /// 状态条上的文案（人话，T-034）：五态各一句。
+    pub fn caption(self) -> &'static str {
+        match self {
+            BallState::Idle => "待命：按热键说话",
+            BallState::Listening => "在听，请说",
+            BallState::Executing => "正在做",
+            BallState::ConfirmPending => "等你确认",
+            BallState::Done => "好了",
+        }
+    }
+
+    /// 指针动画（T-034）：按毫秒算的小圆点左右偏移与半径（周期随状态不同）。
+    pub fn pointer_anim(self, t_ms: u64) -> (i32, u8) {
+        let period: u64 = match self {
+            BallState::Idle => 2400,
+            BallState::Listening => 900,
+            BallState::Executing => 700,
+            BallState::ConfirmPending => 1200,
+            BallState::Done => 600,
+        };
+        let phase = (t_ms % period) as f64 / period as f64;
+        let s = (phase * std::f64::consts::TAU).sin();
+        match self {
+            BallState::Idle => ((s * 1.5).round() as i32, 3),
+            BallState::Listening => ((s * 3.0).round() as i32, 4 + (phase * 2.0) as u8),
+            BallState::Executing => ((s * 2.0).round() as i32, 4),
+            BallState::ConfirmPending => ((s * 2.0).round() as i32, 5),
+            BallState::Done => (0, 4),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +271,15 @@ impl BallModel {
         }
     }
 
+    /// 状态条上最终显示的一行：有细节显示细节，没有就显示状态名（空态另给一句文案）。
+    pub fn status_line(&self) -> String {
+        if self.detail.is_empty() {
+            self.state.caption().to_string()
+        } else {
+            self.detail.clone()
+        }
+    }
+
     /// Text shown next to the ball (state name or current detail), neutral wording.
     pub fn label(&self) -> String {
         if self.detail.is_empty() {
@@ -304,6 +355,87 @@ mod tests {
         // done: left/right route as idle
         m.on_done(Instant::now());
         assert_eq!(m.on_click(false, 20, 20, WINDOW_W, WINDOW_H), BallClick::TypeInput);
+    }
+
+    #[test]
+    fn five_states_have_screen_and_words_5_of_5() {
+        // 五态各有一套「画面」（颜色 + 姿态 + 指针动画）和「文案」（状态名 + 状态条一句话）。
+        let mut colors: Vec<[u8; 3]> = Vec::new();
+        let mut captions: Vec<&'static str> = Vec::new();
+        let mut poses: Vec<&'static str> = Vec::new();
+        let mut ok = 0usize;
+        for st in BallState::ALL {
+            let c = st.color();
+            let cap = st.caption();
+            let pose = st.pose();
+            let name = st.name();
+            let (dx0, r0) = st.pointer_anim(0);
+            let (dx1, r1) = st.pointer_anim(200);
+            if c[0] > 0 || c[1] > 0 || c[2] > 0
+                && !cap.is_empty()
+                && !pose.is_empty()
+                && !name.is_empty()
+                && r0 >= 1
+                && r1 >= 1
+                && (dx0 != dx1 || r0 != r1 || st == BallState::Done)
+            {
+                ok += 1;
+            }
+            colors.push(c);
+            captions.push(cap);
+            poses.push(pose);
+        }
+        // 文案五句各不相同
+        captions.sort();
+        captions.dedup();
+        assert_eq!(captions.len(), 5, "five distinct captions");
+        poses.sort();
+        poses.dedup();
+        assert_eq!(poses.len(), 5, "five distinct poses");
+        colors.sort();
+        colors.dedup();
+        assert_eq!(colors.len(), 4, "same colour only for executing/done, others distinct");
+        assert_eq!(ok, 5, "five states each with screen + words 5/5");
+
+        let mut m = BallModel::new();
+        assert_eq!(m.status_line(), BallState::Idle.caption());
+        m.on_utterance("打开设置");
+        assert_eq!(m.status_line(), "打开设置");
+        m.on_step("点击 确定");
+        assert_eq!(m.status_line(), "点击 确定");
+    }
+
+    #[test]
+    fn state_switch_within_100ms_10_of_10() {
+        let mut worst = Duration::ZERO;
+        let mut slow = 0usize;
+        for _ in 0..10 {
+            let mut m = BallModel::new();
+            for (step, act) in [
+                ("listening", 0u8),
+                ("executing", 1),
+                ("confirm", 2),
+                ("done", 3),
+                ("idle", 4),
+            ] {
+                let t0 = Instant::now();
+                match act {
+                    0 => m.on_utterance("做点事"),
+                    1 => m.on_step("点击 确定"),
+                    2 => m.on_confirm("发送"),
+                    3 => m.on_done(Instant::now()),
+                    _ => m.on_cancel(),
+                }
+                let took = t0.elapsed();
+                worst = worst.max(took);
+                if took > Duration::from_millis(100) {
+                    slow += 1;
+                }
+                let _ = step;
+            }
+        }
+        println!("BALL_SWITCH worst_ms={}", worst.as_millis());
+        assert_eq!(slow, 0, "10 rounds x 5 switches, every switch must be within 100 ms");
     }
 
     #[test]

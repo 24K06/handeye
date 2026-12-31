@@ -1,5 +1,6 @@
 mod action;
 mod agent;
+mod app;
 mod annotate;
 mod annotate_window;
 mod ball;
@@ -800,6 +801,15 @@ fn cmd_suite(root: &Path) -> i32 {
 
 fn cmd_ui(root: &Path) -> i32 {
     let root_buf = root.to_path_buf();
+    // 单实例（T-034）：已有一份在跑就只把它唤出来并置前，不再开第二份。
+    let _single = match app::try_acquire(app::INSTANCE_MUTEX) {
+        Some(s) => s,
+        None => {
+            let woken = app::wake_existing(overlay::CLASS, overlay::WAKE_MSG);
+            println!("UI_ALREADY_RUNNING woken={}", woken);
+            return 0;
+        }
+    };
     // Crescent demo: show the ball, walk through the five states, print the click actions.
     let handle = match overlay::spawn() {
         Ok(h) => h,
@@ -810,6 +820,23 @@ fn cmd_ui(root: &Path) -> i32 {
     };
     let sh = handle.shared.clone();
     println!("UI_READY state={}", sh.model.lock().unwrap().state().name());
+    // 设置一改，工作线程按新配置热重启（3 秒内），界面线程不动。
+    let ui_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let stop = ui_stop.clone();
+        let path = root.join("settings.toml");
+        let initial = fs::read_to_string(&path).unwrap_or_default();
+        let log = Logger::init(root).ok();
+        let worker_log = Logger::init(root).ok();
+        let _ = std::thread::Builder::new()
+            .name("handeye-supervisor".into())
+            .spawn(move || {
+                let worker = app::ThreadWorker::new("handeye-worker", worker_log);
+                let mut sup = app::Supervisor::new(worker, initial, app::DEFAULT_POLL_MS, log);
+                sup.run(&path, &stop);
+                sup.stop();
+            });
+    }
     let demo: [(&str, Box<dyn Fn(&mut ball::BallModel)>); 5] = [
         ("listening", Box::new(|m: &mut ball::BallModel| m.on_utterance("打开设置"))),
         ("executing", Box::new(|m: &mut ball::BallModel| m.on_step("点击 确定"))),
@@ -832,6 +859,11 @@ fn cmd_ui(root: &Path) -> i32 {
                 println!("UI_ACTION OpenSettings");
                 settings_window::open(&root_buf);
             }
+            Ok(overlay::UiAction::Pause) => {
+                let now = !sh.paused.load(std::sync::atomic::Ordering::SeqCst);
+                sh.paused.store(now, std::sync::atomic::Ordering::SeqCst);
+                println!("UI_PAUSED {}", now);
+            }
             Ok(a) => println!("UI_ACTION {:?}", a),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if std::time::Instant::now() > deadline {
@@ -841,6 +873,7 @@ fn cmd_ui(root: &Path) -> i32 {
             Err(_) => break,
         }
     }
+    ui_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     overlay::quit_ui(&sh);
     0
 }
