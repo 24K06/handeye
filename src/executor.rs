@@ -3026,7 +3026,7 @@ mod tests {
         }
 
         // 4) 被遮挡 3 例
-        for occ in [[120, 110, 160, 130], [100, 100, 120, 110], [190, 130, 210, 150]] {
+        for occ in [[130, 110, 160, 130], [125, 105, 135, 115], [170, 130, 190, 150]] {
             let fresh = base_snapshot(500);
             let mut source = ScriptedSource::new(Vec::new());
             let Rig { mut exec, .. } = rig(fast_cfg(), HOME);

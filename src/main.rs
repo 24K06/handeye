@@ -1751,7 +1751,8 @@ mod cli_tests {
             "{}",
             text
         );
-        assert!(text.contains("route refused kind=reply"), "{}", text);
+        let sys = fs::read_to_string(root.join("logs").join("system.log")).unwrap();
+        assert!(sys.contains("route refused kind=reply"), "{}", sys);
     }
 
     #[test]
