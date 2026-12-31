@@ -58,7 +58,7 @@ python scripts\publish.py --publish --notes "本次更新要点"   # 真发：�
 src/            主程序（agent/wire/snapshot/executor/gate/... 见各文件头注释）
 assets/         设置窗内置页面
 scripts/        version.py / backup.py / sign_release.ps1 / verify_signature.ps1 / diagnostics.py / lightweight.py / publish.py
-docs 等         RULES.md（红线） AGENTS.md（约定与位置） 离线测试报告.md 更新清单规范.md 环境清单.md 设置说明.md PRIVACY.md 验收核对.md
+docs 等         RULES.md（红线） AGENTS.md（约定与位置） 离线测试报告.md 更新清单规范.md 环境清单.md 设置说明.md PRIVACY.md 验收核对.md 本机实测清单.md AI代测手册.md
 defaults/       默认设置与默认提示词模板（与内置默认逐字一致）
 version.json    显示版、内部号、历史号
 ```
