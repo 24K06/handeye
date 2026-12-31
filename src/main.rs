@@ -1,4 +1,5 @@
 mod agent;
+mod ball;
 mod capture;
 mod crash;
 mod executor;
@@ -7,14 +8,17 @@ mod gate;
 mod input_hook;
 mod logging;
 mod mic;
+mod overlay;
 mod png;
 mod pointer_lease;
+mod settings;
 mod snapshot;
 mod uia;
 mod wire;
 
 use agent::{Agent, AgentEvent, Budget, StepOutcome, StepRunner};
 use logging::{Channel, Logger, MAX_FILE_BYTES};
+use settings::{load_prompt, load_settings, DEFAULT_SETTINGS_TEXT, GUIDE_TEXT};
 use snapshot::{FrameStatus, Senser, SenseConfig, UiaChannel};
 use std::env;
 use std::fs;
@@ -357,102 +361,7 @@ fn selftest(base: &Path) -> i32 {
     0
 }
 
-// ---------- T-009 CLI: settings / check / run / mic / prompt / guide / restore ----------
-
-pub const DEFAULT_SETTINGS_TEXT: &str = "\
-# HandEye settings（可改，重启生效）
-[budget]
-max_steps = 20
-max_ms = 120000
-
-[model]
-base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
-model = \"qwen-vl-max\"
-api_key_env = \"HANDEYE_API_KEY\"
-";
-
-pub const GUIDE_TEXT: &str = "\
-HandEye 使用引导（v0.0.1）
-1. 对着麦克风说你要做什么，程序读取当前窗口控件树，必要时截图，交给模型规划。
-2. 说「不对 / 算了」立即作废还没执行的步骤；连按两次 Esc 或点停止按钮马上停下并松开按住的键。
-3. 发送 / 删除 / 付款这类高危动作一定会先问你，确认后才动手。
-4. 想先看它打算怎么做：运行 handeye run \"你的话\"（演练，只打印动作，不碰鼠标键盘）；
-   加 --execute 才真正操作。
-5. 模型 Key 从环境变量读取（见 settings.toml 的 api_key_env），不写进程序与日志。
-6. 改乱了配置：运行 handeye restore 恢复默认，改过的文件会先自动备份。
-";
-
-#[derive(Clone, Debug)]
-pub struct Settings {
-    pub max_steps: usize,
-    pub max_ms: u64,
-    pub base: String,
-    pub model: String,
-    pub api_key_env: String,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            max_steps: agent::DEFAULT_MAX_STEPS,
-            max_ms: agent::DEFAULT_MAX_MS,
-            base: WireConfig::default().base,
-            model: WireConfig::default().model,
-            api_key_env: WireConfig::default().api_key_env,
-        }
-    }
-}
-
-pub fn load_settings(root: &Path) -> Settings {
-    let mut s = Settings::default();
-    let text = match fs::read_to_string(root.join("settings.toml")) {
-        Ok(t) => t,
-        Err(_) => return s,
-    };
-    let mut section = String::new();
-    for line in text.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        if l.starts_with('[') && l.ends_with(']') {
-            section = l[1..l.len() - 1].trim().to_string();
-            continue;
-        }
-        if let Some((k, v)) = l.split_once('=') {
-            let k = k.trim();
-            let v = v.trim().trim_matches('"').trim_matches('\'');
-            match (section.as_str(), k) {
-                ("budget", "max_steps") => {
-                    if let Ok(n) = v.parse::<usize>() {
-                        if n > 0 {
-                            s.max_steps = n;
-                        }
-                    }
-                }
-                ("budget", "max_ms") => {
-                    if let Ok(n) = v.parse::<u64>() {
-                        if n > 0 {
-                            s.max_ms = n;
-                        }
-                    }
-                }
-                ("model", "base") => s.base = v.to_string(),
-                ("model", "model") => s.model = v.to_string(),
-                ("model", "api_key_env") => s.api_key_env = v.to_string(),
-                _ => {}
-            }
-        }
-    }
-    s
-}
-
-pub fn load_prompt(root: &Path) -> String {
-    fs::read_to_string(root.join("prompts").join("system.txt"))
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| wire::SYSTEM_PROMPT.to_string())
-}
+// ---------- T-009 CLI: check / run / mic / prompt / guide / restore ----------
 
 /// Count plaintext-credential-looking fragments in a text (redacted markers excluded).
 pub fn scan_text_for_credentials(text: &str) -> usize {
@@ -502,6 +411,7 @@ fn scan_logs(root: &Path) -> usize {
 }
 
 fn cmd_check(root: &Path) -> i32 {
+    report_settings_issue(root);
     let mut ok = 0;
     let mut fail = 0;
     let base = env::temp_dir();
@@ -661,6 +571,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
         println!("usage: handeye run \"<一句话>\" [--execute] [--mock file.sse]");
         return 2;
     }
+    report_settings_issue(root);
     let logger = Logger::init(root).ok();
     let s = load_settings(root);
     let budget = Budget {
@@ -841,6 +752,61 @@ fn cmd_suite(root: &Path) -> i32 {
     if r.failed == 0 { 0 } else { 1 }
 }
 
+
+fn cmd_ui(_root: &Path) -> i32 {
+    // Crescent demo: show the ball, walk through the five states, print the click actions.
+    let handle = match overlay::spawn() {
+        Ok(h) => h,
+        Err(e) => {
+            println!("UI_FAIL {}", e);
+            return 1;
+        }
+    };
+    let sh = handle.shared.clone();
+    println!("UI_READY state={}", sh.model.lock().unwrap().state().name());
+    let demo: [(&str, Box<dyn Fn(&mut ball::BallModel)>); 5] = [
+        ("listening", Box::new(|m: &mut ball::BallModel| m.on_utterance("打开设置"))),
+        ("executing", Box::new(|m: &mut ball::BallModel| m.on_step("点击 确定"))),
+        ("confirm_pending", Box::new(|m: &mut ball::BallModel| m.on_confirm("发送 邮件"))),
+        ("done", Box::new(|m: &mut ball::BallModel| m.on_done(std::time::Instant::now()))),
+        ("idle", Box::new(|m: &mut ball::BallModel| m.on_cancel())),
+    ];
+    for (name, f) in demo {
+        sh.update(|m| f(m));
+        println!("UI_STATE {}", sh.model.lock().unwrap().state().name());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = name;
+    }
+    // wait up to 20s for a quit action (tray → 退出) while relaying click actions
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match handle.rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(overlay::UiAction::Quit) => break,
+            Ok(a) => println!("UI_ACTION {:?}", a),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    overlay::quit_ui(&sh);
+    0
+}
+
+
+fn cmd_ai_edit(root: &Path) -> i32 {
+    let text = settings::export_ai_text(root);
+    let dir = root.join("exports");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("让AI帮你改.txt");
+    let _ = fs::write(&path, text.as_bytes());
+    println!("{}", text);
+    println!("AI_EDIT_EXPORTED {}", path.display());
+    0
+}
+
 fn cmd_mic() -> i32 {
     let n = mic::device_count();
     match mic::probe(1000) {
@@ -865,72 +831,24 @@ fn cmd_guide() -> i32 {
     0
 }
 
-pub fn default_prompt_text() -> String {
-    format!("{}\n", wire::SYSTEM_PROMPT)
-}
-
 fn cmd_restore(root: &Path) -> i32 {
-    let ts = format!(
-        "{:?}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    );
-    let files: Vec<(&str, String)> = vec![
-        ("settings.toml", DEFAULT_SETTINGS_TEXT.to_string()),
-        ("prompts/system.txt", default_prompt_text()),
-    ];
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let lines = settings::restore_defaults(root, ts);
     let mut ok = true;
-    for (rel, default_text) in files {
-        let path = root.join(rel);
-        let current = fs::read_to_string(&path).ok();
-        match current {
-            Some(cur) if cur == default_text => {
-                println!("RESTORE file={} action=unchanged", rel);
-            }
-            Some(cur) => {
-                let bak = root
-                    .join("backups")
-                    .join(format!("restore_{}", ts))
-                    .join(rel);
-                if let Some(parent) = bak.parent() {
-                    if let Err(e) = fs::create_dir_all(parent) {
-                        println!("RESTORE file={} action=error detail={}", rel, e);
-                        ok = false;
-                        continue;
-                    }
-                }
-                if let Err(e) = fs::write(&bak, cur.as_bytes()) {
-                    println!("RESTORE file={} action=error detail={}", rel, e);
+    for (rel, action) in lines {
+        match action {
+            "restored" => println!(
+                "RESTORE file={} action=restored backup=backups/restore_{}/{}",
+                rel, ts, rel
+            ),
+            other => {
+                if other == "error" {
                     ok = false;
-                    continue;
                 }
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                match fs::write(&path, default_text.as_bytes()) {
-                    Ok(_) => println!(
-                        "RESTORE file={} action=restored backup=backups/restore_{}/{}",
-                        rel, ts, rel
-                    ),
-                    Err(e) => {
-                        println!("RESTORE file={} action=error detail={}", rel, e);
-                        ok = false;
-                    }
-                }
-            }
-            None => {
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                match fs::write(&path, default_text.as_bytes()) {
-                    Ok(_) => println!("RESTORE file={} action=created", rel),
-                    Err(e) => {
-                        println!("RESTORE file={} action=error detail={}", rel, e);
-                        ok = false;
-                    }
-                }
+                println!("RESTORE file={} action={}", rel, other);
             }
         }
     }
@@ -938,6 +856,17 @@ fn cmd_restore(root: &Path) -> i32 {
         0
     } else {
         1
+    }
+}
+
+/// Startup hint when settings.toml has a bad item (names the exact line/item).
+fn report_settings_issue(root: &Path) {
+    let (_s, issue) = settings::load_settings_checked(root);
+    if let Some(i) = issue {
+        println!("SETTINGS_WARN {}", i.hint());
+        if let Ok(l) = Logger::init(root) {
+            let _ = l.log(Channel::System, &format!("settings warn {}", i.hint()));
+        }
     }
 }
 
@@ -971,8 +900,11 @@ fn main() {
         "guide" => std::process::exit(cmd_guide()),
         "restore" => std::process::exit(cmd_restore(&root)),
         "suite" => std::process::exit(cmd_suite(&root)),
+        "ui" => std::process::exit(cmd_ui(&root)),
+        "ai-edit" => std::process::exit(cmd_ai_edit(&root)),
         _ => {}
     }
+    report_settings_issue(&root);
     enable_dpi_awareness();
     let logger = Logger::init(&root).expect("init logger");
     logger

@@ -1,0 +1,324 @@
+//! settings.rs — settings.toml / prompts handling (T-011).
+//!
+//! * strict-ish validation that names the offending item and line (startup hint explains what
+//!   to fix, and defaults are used instead of crashing);
+//! * restore-to-default with timestamped backup of modified files;
+//! * prompts live in `prompts/system.txt`, re-read at startup so edits apply after restart;
+//! * "let AI help you edit" plain-text export (never includes credential values).
+
+use crate::agent::{DEFAULT_MAX_MS, DEFAULT_MAX_STEPS};
+use crate::wire::WireConfig;
+use std::fs;
+use std::path::Path;
+
+pub const DEFAULT_SETTINGS_TEXT: &str = "\
+# HandEye settings（可改，重启生效）
+[budget]
+max_steps = 20
+max_ms = 120000
+
+[model]
+base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
+model = \"qwen-vl-max\"
+api_key_env = \"HANDEYE_API_KEY\"
+";
+
+pub const GUIDE_TEXT: &str = "\
+HandEye 使用引导（v0.0.1）
+1. 对着麦克风说你要做什么，程序读取当前窗口控件树，必要时截图，交给模型规划。
+2. 说「不对 / 算了」立即作废还没执行的步骤；连按两次 Esc 或点停止按钮马上停下并松开按住的键。
+3. 发送 / 删除 / 付款这类高危动作一定会先问你，确认后才动手。
+4. 想先看它打算怎么做：运行 handeye run \"你的话\"（演练，只打印动作，不碰鼠标键盘）；
+   加 --execute 才真正操作。
+5. 模型 Key 从环境变量读取（见 settings.toml 的 api_key_env），不写进程序与日志。
+6. 改乱了配置：运行 handeye restore 恢复默认，改过的文件会先自动备份。
+7. 设置窗：右键顶部小球打开；关掉即释放，不留后台。
+";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub max_steps: usize,
+    pub max_ms: u64,
+    pub base: String,
+    pub model: String,
+    pub api_key_env: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_steps: DEFAULT_MAX_STEPS,
+            max_ms: DEFAULT_MAX_MS,
+            base: WireConfig::default().base,
+            model: WireConfig::default().model,
+            api_key_env: WireConfig::default().api_key_env,
+        }
+    }
+}
+
+/// A single problem found while reading settings.toml. `item` names the exact field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsIssue {
+    pub line: usize,
+    pub section: String,
+    pub key: String,
+    pub detail: String,
+}
+
+impl SettingsIssue {
+    /// Neutral one-line startup hint, e.g.
+    /// `settings.toml 第 3 行 [budget].max_steps 无效：不是正整数；已用默认值 20；运行 handeye restore 可恢复默认`.
+    pub fn hint(&self) -> String {
+        format!(
+            "settings.toml 第 {} 行 [{}].{} 无效：{}；已用默认值；运行 handeye restore 可恢复默认",
+            self.line, self.section, self.key, self.detail
+        )
+    }
+}
+
+/// Parse settings.toml. Returns (settings, first issue if any). Unknown sections/keys and
+/// malformed values never abort; the first issue is returned for the startup hint.
+pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
+    let mut s = Settings::default();
+    let mut issue: Option<SettingsIssue> = None;
+    let mut section = String::new();
+    let note_issue = |line: usize, section: &str, key: &str, detail: &str, slot: &mut Option<SettingsIssue>| {
+        if slot.is_none() {
+            *slot = Some(SettingsIssue {
+                line,
+                section: section.to_string(),
+                key: key.to_string(),
+                detail: detail.to_string(),
+            });
+        }
+    };
+    let known_sections = ["budget", "model"];
+    for (idx, raw) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with('[') && l.ends_with(']') {
+            section = l[1..l.len() - 1].trim().to_string();
+            if !known_sections.contains(&section.as_str()) {
+                note_issue(lineno, &section, "", "未知配置段", &mut issue);
+            }
+            continue;
+        }
+        let (k, v) = match l.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => {
+                note_issue(lineno, &section, "?", "不是 键=值 形式", &mut issue);
+                continue;
+            }
+        };
+        let unq = v.trim_matches('"').trim_matches('\'');
+        match (section.as_str(), k) {
+            ("budget", "max_steps") => match unq.parse::<usize>() {
+                Ok(n) if n > 0 => s.max_steps = n,
+                _ => note_issue(lineno, "budget", k, "不是正整数", &mut issue),
+            },
+            ("budget", "max_ms") => match unq.parse::<u64>() {
+                Ok(n) if n > 0 => s.max_ms = n,
+                _ => note_issue(lineno, "budget", k, "不是正整数", &mut issue),
+            },
+            ("model", "base") => {
+                if unq.starts_with("http://") || unq.starts_with("https://") {
+                    s.base = unq.to_string();
+                } else {
+                    note_issue(lineno, "model", k, "必须以 http:// 或 https:// 开头", &mut issue);
+                }
+            }
+            ("model", "model") => {
+                if unq.is_empty() {
+                    note_issue(lineno, "model", k, "不能为空", &mut issue);
+                } else {
+                    s.model = unq.to_string();
+                }
+            }
+            ("model", "api_key_env") => {
+                if unq.is_empty() || !unq.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    note_issue(lineno, "model", k, "只能是环境变量名（字母数字下划线）", &mut issue);
+                } else {
+                    s.api_key_env = unq.to_string();
+                }
+            }
+            _ => note_issue(lineno, &section, k, "未知配置项", &mut issue),
+        }
+    }
+    (s, issue)
+}
+
+/// Load settings from `<root>/settings.toml`; returns the settings plus an optional issue for
+/// the startup hint. Missing file = defaults silently.
+pub fn load_settings_checked(root: &Path) -> (Settings, Option<SettingsIssue>) {
+    match fs::read_to_string(root.join("settings.toml")) {
+        Ok(text) => parse_settings(&text),
+        Err(_) => (Settings::default(), None),
+    }
+}
+
+pub fn load_settings(root: &Path) -> Settings {
+    load_settings_checked(root).0
+}
+
+pub fn load_prompt(root: &Path) -> String {
+    fs::read_to_string(root.join("prompts").join("system.txt"))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| crate::wire::SYSTEM_PROMPT.to_string())
+}
+
+pub fn default_prompt_text() -> String {
+    format!("{}\n", crate::wire::SYSTEM_PROMPT)
+}
+
+/// Files restored by `restore`: settings.toml and prompts/system.txt.
+pub fn restore_defaults(root: &Path, ts: u64) -> Vec<(String, &'static str)> {
+    let files: Vec<(&str, String)> = vec![
+        ("settings.toml", DEFAULT_SETTINGS_TEXT.to_string()),
+        ("prompts/system.txt", default_prompt_text()),
+    ];
+    let mut lines = Vec::new();
+    for (rel, default_text) in files {
+        let path = root.join(rel);
+        let current = fs::read_to_string(&path).ok();
+        match current {
+            Some(cur) if cur == default_text => lines.push((rel.to_string(), "unchanged")),
+            Some(cur) => {
+                let bak = root
+                    .join("backups")
+                    .join(format!("restore_{}", ts))
+                    .join(rel);
+                if let Some(parent) = bak.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::write(&bak, cur.as_bytes()).is_err() {
+                    lines.push((rel.to_string(), "error"));
+                    continue;
+                }
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::write(&path, default_text.as_bytes()).is_ok() {
+                    lines.push((rel.to_string(), "restored"));
+                } else {
+                    lines.push((rel.to_string(), "error"));
+                }
+            }
+            None => {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::write(&path, default_text.as_bytes()).is_ok() {
+                    lines.push((rel.to_string(), "created"));
+                } else {
+                    lines.push((rel.to_string(), "error"));
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Plain-text block the user can copy to an AI to edit settings: current settings, prompt path,
+/// guidance, and an explicit reminder that credential *values* are not in the file (env name only).
+pub fn export_ai_text(root: &Path) -> String {
+    let (s, issue) = load_settings_checked(root);
+    let prompt = load_prompt(root);
+    let mut out = String::new();
+    out.push_str("# HandEye 配置导出（让 AI 帮你改）\n\n");
+    out.push_str("请帮我修改下面的配置，只改 settings.toml / prompts/system.txt，不要写任何密钥值。\n\n");
+    out.push_str("## settings.toml 当前内容\n");
+    match fs::read_to_string(root.join("settings.toml")) {
+        Ok(t) => out.push_str(&t),
+        Err(_) => out.push_str(&format!("(缺失，使用默认)\n{}", DEFAULT_SETTINGS_TEXT)),
+    }
+    out.push_str("\n## 生效值（校验后）\n");
+    out.push_str(&format!(
+        "max_steps={} max_ms={} base={} model={} api_key_env={}\n",
+        s.max_steps, s.max_ms, s.base, s.model, s.api_key_env
+    ));
+    if let Some(i) = &issue {
+        out.push_str(&format!("## 当前校验提示\n{}\n", i.hint()));
+    }
+    out.push_str("\n## prompts/system.txt 路径与内容\n");
+    out.push_str(&prompt);
+    out.push_str("\n## 说明\n- 修改 settings.toml 重启生效；修改 prompts/system.txt 重启生效。\n- api_key_env 只写环境变量名，不要写 Key 值。\n- 改坏了运行 handeye restore 恢复默认（改过的文件会先备份）。\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("handeye_settings_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bad_setting_names_exact_item_and_restore_recovers() {
+        let root = tmp("bad");
+        fs::write(
+            root.join("settings.toml"),
+            "# c\n[budget]\nmax_steps = abc\nmax_ms = 5000\n",
+        )
+        .unwrap();
+        let (_s, issue) = load_settings_checked(&root);
+        let issue = issue.expect("issue expected");
+        assert_eq!(issue.section, "budget");
+        assert_eq!(issue.key, "max_steps");
+        assert_eq!(issue.line, 3);
+        let hint = issue.hint();
+        assert!(hint.contains("max_steps") && hint.contains("第 3 行"), "{}", hint);
+        // defaults still usable
+        assert_eq!(load_settings(&root).max_steps, 20);
+        // restore
+        let lines = restore_defaults(&root, 123);
+        assert!(lines.iter().any(|(f, a)| f == "settings.toml" && *a == "restored"));
+        let (_s, issue2) = load_settings_checked(&root);
+        assert!(issue2.is_none());
+    }
+
+    #[test]
+    fn unknown_key_and_bad_url_are_reported() {
+        let (_, issue) = parse_settings("[model]\nbase = http://ok\nbogus = 1\n");
+        let i = issue.unwrap();
+        assert_eq!(i.key, "bogus");
+        assert!(i.hint().contains("未知配置项"));
+        let (_, issue) = parse_settings("[model]\nbase = ftp://x\n");
+        assert!(issue.unwrap().hint().contains("http"));
+        let (_, issue) = parse_settings("[budget]\nmax_ms = 0\n");
+        assert_eq!(issue.unwrap().key, "max_ms");
+    }
+
+    #[test]
+    fn prompt_edit_applies_after_reload() {
+        let root = tmp("prompt");
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(root.join("prompts").join("system.txt"), "PROMPT_A\n").unwrap();
+        assert_eq!(load_prompt(&root), "PROMPT_A\n");
+        fs::write(root.join("prompts").join("system.txt"), "PROMPT_B\n").unwrap();
+        assert_eq!(load_prompt(&root), "PROMPT_B\n");
+    }
+
+    #[test]
+    fn ai_export_has_no_credential_value() {
+        let root = tmp("export");
+        fs::write(
+            root.join("settings.toml"),
+            "[budget]\nmax_steps = 5\nmax_ms = 5000\n[model]\nbase = \"http://x\"\nmodel = \"m\"\napi_key_env = \"MY_KEY\"\n",
+        )
+        .unwrap();
+        let text = export_ai_text(&root);
+        assert!(text.contains("max_steps=5"));
+        assert!(text.contains("api_key_env=MY_KEY"));
+        assert!(!text.contains("sk-"));
+        assert_eq!(crate::scan_text_for_credentials(&text), 0);
+    }
+}
