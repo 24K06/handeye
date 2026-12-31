@@ -25,9 +25,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_KEYBOARD, KEYBDINPUT, VIRTUAL_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, PeekMessageW, PostThreadMessageW,
     SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT,
@@ -36,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
-/// Tag embedded in every synthetic event our own executor sends so the hooks ignore it.
-pub const INJECT_MAGIC: usize = 0x4845_4E59; // "HENY"
+/// 注入事件带的自有标记（"HENY"）：实现收在 input.rs（T-035，SendInput 唯一出口）。
+pub use crate::input::INJECT_MAGIC;
 
 pub const VK_ESCAPE_CODE: u16 = 0x1B;
 pub const DEFAULT_ESC_GAP_MS: u64 = 400;
@@ -285,19 +283,7 @@ pub fn set_cursor_point(p: Point) -> bool {
 }
 
 fn raw_key_up(vk: u16) -> bool {
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: 0,
-                dwFlags: KEYEVENTF_KEYUP,
-                time: 0,
-                dwExtraInfo: INJECT_MAGIC,
-            },
-        },
-    };
-    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
+    crate::input::send(&[crate::input::key_input(vk, true)])
 }
 
 struct HookShared {
@@ -508,8 +494,8 @@ impl InputFeed for InputHook {
 mod tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT_0, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP as KF_UP, MOUSEINPUT,
-        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, VK_F24,
+        GetAsyncKeyState, SendInput, INPUT_0, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP as KF_UP,
+        MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, VK_F24,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 

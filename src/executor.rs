@@ -26,7 +26,7 @@ use crate::gesture::{self, Btn, Ev, Timing};
 use crate::gate::{
     self, ActionKind, ActionRequest, ConfirmOutcome, GateDecision, Permission, TargetQuery,
 };
-use crate::input_hook::{InputEvent, InputFeed, INJECT_MAGIC};
+use crate::input_hook::{InputEvent, InputFeed};
 use crate::pointer_lease::{Lease, Point};
 use crate::snapshot::{Snapshot, UiaChannel};
 use crate::uia::UiNode;
@@ -35,27 +35,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::BSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
-use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-};
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants,
     UIA_InvokePatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, VIRTUAL_KEY,
 };
 
 pub const DEFAULT_MOVE_STEP_MS: u64 = 5;
@@ -371,72 +358,18 @@ pub trait InputDevice: Send {
     }
 }
 
-/// Real device: every event carries `INJECT_MAGIC` so our own hooks ignore it.
+/// Real device: 走 `crate::input` 的唯一出口，每个事件都带 `INJECT_MAGIC`，自家钩子会忽略。
 pub struct WinDevice;
 
 impl WinDevice {
-    fn send(inputs: &[INPUT]) -> bool {
-        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
-        sent as usize == inputs.len()
-    }
-
-    fn key_input(vk: u16, up: bool) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
-                    dwFlags: if up {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        KEYBD_EVENT_FLAGS(0)
-                    },
-                    time: 0,
-                    dwExtraInfo: INJECT_MAGIC,
-                },
-            },
-        }
-    }
-
-    fn mouse_button_input(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> INPUT {
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: INJECT_MAGIC,
-                },
-            },
-        }
-    }
-
-    fn unicode_input(unit: u16, up: bool) -> INPUT {
-        let mut flags = KEYEVENTF_UNICODE;
-        if up {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: unit,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: INJECT_MAGIC,
-                },
-            },
-        }
-    }
-}
-
-impl WinDevice {
-    fn button_flag(button: MouseButton, down: bool) -> windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS {
+    fn button_flag(
+        button: MouseButton,
+        down: bool,
+    ) -> windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        };
         match (button, down) {
             (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
             (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
@@ -444,22 +377,6 @@ impl WinDevice {
             (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
             (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
             (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
-        }
-    }
-
-    fn wheel_input(delta: i32) -> INPUT {
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: delta as u32,
-                    dwFlags: MOUSEEVENTF_WHEEL,
-                    time: 0,
-                    dwExtraInfo: INJECT_MAGIC,
-                },
-            },
         }
     }
 }
@@ -474,35 +391,40 @@ impl InputDevice for WinDevice {
     }
 
     fn click(&mut self, button: MouseButton) -> bool {
-        let (down, up) = (Self::button_flag(button, true), Self::button_flag(button, false));
-        Self::send(&[Self::mouse_button_input(down), Self::mouse_button_input(up)])
+        crate::input::send(&[
+            crate::input::mouse_button_input(Self::button_flag(button, true)),
+            crate::input::mouse_button_input(Self::button_flag(button, false)),
+        ])
     }
 
     fn press(&mut self, button: MouseButton) -> bool {
-        Self::send(&[Self::mouse_button_input(Self::button_flag(button, true))])
+        crate::input::send(&[crate::input::mouse_button_input(Self::button_flag(button, true))])
     }
 
     fn release(&mut self, button: MouseButton) -> bool {
-        Self::send(&[Self::mouse_button_input(Self::button_flag(button, false))])
+        crate::input::send(&[crate::input::mouse_button_input(Self::button_flag(button, false))])
     }
 
     fn wheel(&mut self, delta: i32) -> bool {
-        Self::send(&[Self::wheel_input(delta)])
+        crate::input::send(&[crate::input::wheel_input(delta)])
     }
 
     fn key_down(&mut self, vk: u16) -> bool {
-        Self::send(&[Self::key_input(vk, false)])
+        crate::input::send(&[crate::input::key_input(vk, false)])
     }
 
     fn key_up(&mut self, vk: u16) -> bool {
-        Self::send(&[Self::key_input(vk, true)])
+        crate::input::send(&[crate::input::key_input(vk, true)])
     }
 
     fn type_char(&mut self, ch: char) -> bool {
         let mut buf = [0u16; 2];
         let units = ch.encode_utf16(&mut buf);
         for u in units.iter() {
-            if !Self::send(&[Self::unicode_input(*u, false), Self::unicode_input(*u, true)]) {
+            if !crate::input::send(&[
+                crate::input::unicode_input(*u, false),
+                crate::input::unicode_input(*u, true),
+            ]) {
                 return false;
             }
         }
@@ -910,56 +832,10 @@ impl PreCheckSource for LiveSource {
     }
 }
 
-// ---- UIPI: 目标窗口权限更高（管理员）时拒绝 ----
+// ---- UIPI: 目标窗口权限更高（管理员）时拒绝（实现收在 input.rs，T-035）----
 
-fn token_elevated(process: HANDLE) -> windows::core::Result<bool> {
-    unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
-        let mut e = TOKEN_ELEVATION::default();
-        let mut n = 0u32;
-        let r = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some((&mut e as *mut TOKEN_ELEVATION).cast()),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut n,
-        );
-        let _ = CloseHandle(token);
-        r.map(|_| e.TokenIsElevated != 0)
-    }
-}
-
-/// 本程序是否以管理员身份运行。
-pub fn we_are_elevated() -> bool {
-    token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false)
-}
-
-/// 查不到就当权限更高（宁可不点）。
-fn process_elevated(pid: u32) -> bool {
-    unsafe {
-        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return true;
-        };
-        let r = token_elevated(p).unwrap_or(true);
-        let _ = CloseHandle(p);
-        r
-    }
-}
-
-/// 该窗口的进程是否以管理员身份运行。
-pub fn window_elevated(hwnd: isize) -> bool {
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(HWND(hwnd as *mut core::ffi::c_void), Some(&mut pid));
-    }
-    pid != 0 && process_elevated(pid)
-}
-
-/// 目标窗口权限更高（以管理员运行，而本程序不是）：Windows 会把我们发的点击与按键丢掉。
-pub fn out_of_reach(hwnd: isize) -> bool {
-    !we_are_elevated() && window_elevated(hwnd)
-}
+#[allow(unused_imports)]
+pub use crate::input::{out_of_reach, we_are_elevated, window_elevated};
 
 // ---- picture checks ----
 
@@ -3209,5 +3085,76 @@ mod tests {
             assert!(lease.home().is_none());
         }
         assert_eq!(ok, 3, "elevated target refused 3/3 with reason, no attempt");
+    }
+
+    // ---------- T-035 键名表与组合键 ----------
+
+    #[test]
+    fn combo_strings_parse_execute_and_release_twenty_combos_20_of_20() {
+        let combos = [
+            "ctrl+s", "ctrl+shift+esc", "alt+f4", "win+r", "ctrl+c", "ctrl+v", "ctrl+z", "ctrl+y",
+            "alt+tab", "ctrl+alt+delete", "shift+down", "alt+left", "ctrl+alt+a", "win+shift+s",
+            "ctrl+shift+t", "alt+space", "ctrl+home", "shift+f10", "ctrl+pageup", "win+up",
+        ];
+        assert_eq!(combos.len(), 20);
+        let mut ok = 0usize;
+        for s in combos {
+            let combo = match crate::keys::Combo::parse(s) {
+                Some(c) => c,
+                None => panic!("parse failed: {}", s),
+            };
+            assert!(!combo.keys.is_empty(), "{}", s);
+            let Rig { mut exec, log, lease, _tx, .. } = rig(fast_cfg(), HOME);
+            let (_t, mut feed) = empty_feed();
+            let out = exec.key_combo(&combo.keys, &mut feed);
+            let done = matches!(
+                out,
+                ExecOutcome::Done { route: Route::KeyCombo, steps, .. } if steps as usize == combo.keys.len()
+            );
+            let l = log.lock().unwrap();
+            let downs_ok = l.key_downs == combo.keys;
+            let mut want_up = vec![*combo.keys.last().unwrap()];
+            want_up.extend(combo.keys[..combo.keys.len() - 1].iter().rev().copied());
+            let ups_ok = l.key_ups == want_up;
+            let stuck = !lease.held_keys().is_empty() || lease.keys_held() || l.key_downs.len() != l.key_ups.len();
+            if done && downs_ok && ups_ok && !stuck {
+                ok += 1;
+            } else {
+                panic!("combo {}: out={:?} downs={:?} ups={:?} stuck={}", s, out, l.key_downs, l.key_ups, stuck);
+            }
+        }
+        assert_eq!(ok, 20, "20 combos parsed, executed, released, 0 stuck key 20/20");
+    }
+
+    #[test]
+    fn elevated_targets_refused_before_any_send_3_of_3() {
+        let base = base_snapshot(1);
+        let decision = skip_click_decision();
+        let req = click_request();
+        let mut ok = 0usize;
+        for i in 0..3isize {
+            let mut snap = base.clone();
+            let hwnd = 0x5000 + i as isize;
+            snap.window = Some(mk_window(hwnd));
+            let mut source = ScriptedSource::new(vec![snap.clone()]).with_admin(vec![hwnd]);
+            let Rig { mut exec, log, ilog, lease, _tx } = rig(fast_cfg(), HOME);
+            let (_t, mut feed) = empty_feed();
+            let out = exec.execute(&decision, &req, &snap, None, None, &mut source, &mut feed);
+            match out {
+                ExecOutcome::Aborted { reason, fresh: None } if reason == AbortReason::OutOfReach => {
+                    assert_eq!(source.admin_calls, 1);
+                    assert_eq!(source.fresh_calls, 0, "must refuse before taking a fresh picture");
+                    let l = log.lock().unwrap();
+                    assert!(l.set_cursors.is_empty() && l.clicks.is_empty() && l.presses.is_empty());
+                    assert!(l.key_downs.is_empty() && l.typed.is_empty() && l.wheels.is_empty());
+                    drop(l);
+                    assert!(ilog.lock().unwrap().invoked.is_empty());
+                    assert!(lease.home().is_none());
+                    ok += 1;
+                }
+                other => panic!("case {} got {:?}", i, other),
+            }
+        }
+        assert_eq!(ok, 3, "elevated targets refused before sending anything 3/3");
     }
 }

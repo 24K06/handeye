@@ -18,8 +18,10 @@ mod gesture;
 mod frame_history;
 mod gate;
 mod hearing;
+mod input;
 mod input_hook;
 mod key;
+mod keys;
 mod laps;
 mod ledger;
 mod level_meter;
@@ -55,6 +57,7 @@ mod update;
 mod usage;
 mod voice;
 mod watch;
+mod wincrypt;
 mod wire;
 mod write_along;
 

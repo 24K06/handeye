@@ -165,7 +165,13 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// 系统 SHA-256（T-035：迁到 Windows CNG，旧自实现留作互验 `sha256_hex_soft`）。
 pub fn sha256_hex(data: &[u8]) -> String {
+    crate::wincrypt::sha256_hex(data)
+}
+
+/// 旧的自实现 SHA-256（只用于和系统接口互验，不再对外当唯一口径）。
+pub(crate) fn sha256_hex_soft(data: &[u8]) -> String {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
