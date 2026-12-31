@@ -113,6 +113,21 @@ pub trait Worker: Send {
     fn stop(&mut self);
 }
 
+/// 真正的工作循环（T-039）每一次被起起来时拿到的东西。
+pub struct WorkerRun {
+    /// 置位表示这一代要收工（设置变了，或程序要退）。
+    pub stop: Arc<AtomicBool>,
+    /// 1 = 第一次启动；之后每改一次设置加 1。
+    pub generation: u32,
+    /// 上一代被换掉时正忙着（在听 / 有任务在跑）——新的一代要提示「设置已更新，请再说一次」。
+    pub prev_busy: bool,
+    /// 这一代忙着时置位，下一代替换它之前据此判断。
+    pub busy: Arc<AtomicBool>,
+}
+
+/// 工作循环本体（daemon 的 `run_loop`；测试用假的）。
+pub type LoopFn = Arc<dyn Fn(WorkerRun) + Send + Sync>;
+
 /// 真机工作线程：一个受 `stop` 标志控制的线程；重起 = 置位旧标志、等它退出、再起新线程。
 pub struct ThreadWorker {
     name: String,
@@ -121,6 +136,9 @@ pub struct ThreadWorker {
     pub settings: String,
     pub generation: u32,
     log: Option<Logger>,
+    /// T-039：真工作循环；为空时仍是原来的 20ms 占位循环（既有行为不动）。
+    run: Option<LoopFn>,
+    busy: Arc<AtomicBool>,
 }
 
 impl ThreadWorker {
@@ -132,12 +150,22 @@ impl ThreadWorker {
             settings: String::new(),
             generation: 0,
             log,
+            run: None,
+            busy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// 带真工作循环的 `ThreadWorker`：每次起新的一代都调用 `run(WorkerRun)`。
+    pub fn with_loop(name: &str, log: Option<Logger>, run: LoopFn) -> Self {
+        let mut w = Self::new(name, log);
+        w.run = Some(run);
+        w
     }
 }
 
 impl Worker for ThreadWorker {
     fn restart(&mut self, settings_text: &str) {
+        let prev_busy = self.busy.load(Ordering::Relaxed);
         self.stop();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -151,14 +179,28 @@ impl Worker for ThreadWorker {
                 &format!("worker start gen={} bytes={}", gen, text.len()),
             );
         }
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy2 = busy.clone();
+        let run = self.run.clone();
         let join = std::thread::Builder::new().name(name).spawn(move || {
-            // 占位工作循环（真正的工作在后续任务接入）：每 20ms 看一眼是否要求停下。
-            while !stop2.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
+            match run {
+                Some(f) => f(WorkerRun {
+                    stop: stop2,
+                    generation: gen,
+                    prev_busy,
+                    busy: busy2,
+                }),
+                None => {
+                    // 占位工作循环（没配真循环时保持旧行为）：每 20ms 看一眼是否要求停下。
+                    while !stop2.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
             }
         });
         self.log = log;
         self.stop = Some(stop);
+        self.busy = busy;
         self.join = join.ok();
         self.settings = text.to_string();
         self.generation = gen;

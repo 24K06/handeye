@@ -10,6 +10,7 @@ mod chord;
 mod conversation;
 mod crash;
 mod crops;
+mod daemon;
 mod executor;
 mod fault;
 mod forethought;
@@ -690,7 +691,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
                     .map(|s| s.to_string())
                     .collect();
                 let mut t = wire::MockTransport::new(chunks);
-                run_stream(&mut t, &body, &tx)
+                run_stream(&mut t, &body, &tx, 1)
             }
             Err(e) => Err(format!("read mock {}: {}", path, e)),
         }
@@ -702,7 +703,7 @@ fn cmd_run(root: &Path, args: &[String]) -> i32 {
                     api_key: key,
                     timeout_secs: cfg.timeout_secs,
                 };
-                run_stream(&mut t, &body, &tx)
+                run_stream(&mut t, &body, &tx, 1)
             }
             None => Err(format!(
                 "no_api_key env={} (set it or use --mock)",
@@ -763,11 +764,12 @@ fn run_stream(
     t: &mut dyn Transport,
     body: &str,
     tx: &std::sync::mpsc::Sender<AgentEvent>,
+    id: u64,
 ) -> Result<(), String> {
     let mut st = StreamState::new();
     let send_steps = |steps: Vec<ActionStep>| {
         for step in steps {
-            let _ = tx.send(AgentEvent::ModelStep { id: 1, step });
+            let _ = tx.send(AgentEvent::ModelStep { id, step });
         }
     };
     let res = t.stream(body, &mut |chunk| {
@@ -804,7 +806,7 @@ fn cmd_suite(root: &Path) -> i32 {
 }
 
 
-fn cmd_ui(root: &Path) -> i32 {
+fn cmd_ui(root: &Path, args: &[String]) -> i32 {
     let root_buf = root.to_path_buf();
     // 单实例（T-034）：已有一份在跑就只把它唤出来并置前，不再开第二份。
     let _single = match app::try_acquire(app::INSTANCE_MUTEX) {
@@ -842,18 +844,21 @@ fn cmd_ui(root: &Path) -> i32 {
                 sup.stop();
             });
     }
-    let demo: [(&str, Box<dyn Fn(&mut ball::BallModel)>); 5] = [
-        ("listening", Box::new(|m: &mut ball::BallModel| m.on_utterance("打开设置"))),
-        ("executing", Box::new(|m: &mut ball::BallModel| m.on_step("点击 确定"))),
-        ("confirm_pending", Box::new(|m: &mut ball::BallModel| m.on_confirm("发送 邮件"))),
-        ("done", Box::new(|m: &mut ball::BallModel| m.on_done(std::time::Instant::now()))),
-        ("idle", Box::new(|m: &mut ball::BallModel| m.on_cancel())),
-    ];
-    for (name, f) in demo {
-        sh.update(|m| f(m));
-        println!("UI_STATE {}", sh.model.lock().unwrap().state().name());
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let _ = name;
+    // T-039：五态演示改成可选（handeye ui --demo）；默认 handeye ui 只起小球与外壳，行为保持。
+    if args.iter().any(|a| a == "--demo") {
+        let demo: [(&str, Box<dyn Fn(&mut ball::BallModel)>); 5] = [
+            ("listening", Box::new(|m: &mut ball::BallModel| m.on_utterance("打开设置"))),
+            ("executing", Box::new(|m: &mut ball::BallModel| m.on_step("点击 确定"))),
+            ("confirm_pending", Box::new(|m: &mut ball::BallModel| m.on_confirm("发送 邮件"))),
+            ("done", Box::new(|m: &mut ball::BallModel| m.on_done(std::time::Instant::now()))),
+            ("idle", Box::new(|m: &mut ball::BallModel| m.on_cancel())),
+        ];
+        for (name, f) in demo {
+            sh.update(|m| f(m));
+            println!("UI_STATE {}", sh.model.lock().unwrap().state().name());
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let _ = name;
+        }
     }
     // wait up to 20s for a quit action (tray → 退出) while relaying click actions
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -875,6 +880,80 @@ fn cmd_ui(root: &Path) -> i32 {
                     break;
                 }
             }
+            Err(_) => break,
+        }
+    }
+    ui_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    overlay::quit_ui(&sh);
+    0
+}
+
+
+/// T-039：常驻主循环（`handeye daemon`）。
+/// 小球 / 托盘常驻，工作线程跑 `daemon::win::run_worker`；设置文件一改，Supervisor 在 3 秒内重起工作线程，
+/// 界面线程不动。启动就绪打印 `UI_READY state=idle`。
+fn cmd_daemon(root: &Path) -> i32 {
+    let root_buf = root.to_path_buf();
+    // 单实例：已有一份在跑就只把它唤出来，不再开第二份
+    let _single = match app::try_acquire(app::INSTANCE_MUTEX) {
+        Some(s) => s,
+        None => {
+            let woken = app::wake_existing(overlay::CLASS, overlay::WAKE_MSG);
+            println!("UI_ALREADY_RUNNING woken={}", woken);
+            return 0;
+        }
+    };
+    report_settings_issue(root);
+    report_prompt_issues(root);
+    enable_dpi_awareness();
+    let handle = match overlay::spawn() {
+        Ok(h) => h,
+        Err(e) => {
+            println!("UI_FAIL {}", e);
+            return 1;
+        }
+    };
+    let sh = handle.shared.clone();
+    println!("{}", daemon::READY_LINE);
+    if let Ok(l) = Logger::init(root) {
+        let _ = l.log(Channel::System, "daemon start");
+    }
+    let inbox = std::sync::Arc::new(daemon::win::Inbox::<overlay::UiAction>::new());
+    let ui_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let stop = ui_stop.clone();
+        let path = root.join("settings.toml");
+        let initial = fs::read_to_string(&path).unwrap_or_default();
+        let log = Logger::init(root).ok();
+        let worker_log = Logger::init(root).ok();
+        let r2 = root_buf.clone();
+        let sh2 = sh.clone();
+        let inbox2 = inbox.clone();
+        let _ = std::thread::Builder::new()
+            .name("handeye-supervisor".into())
+            .spawn(move || {
+                let run: app::LoopFn = std::sync::Arc::new(move |run| {
+                    daemon::win::run_worker(r2.clone(), sh2.clone(), inbox2.clone(), run)
+                });
+                let worker = app::ThreadWorker::with_loop("handeye-worker", worker_log, run);
+                let mut sup = app::Supervisor::new(worker, initial, app::DEFAULT_POLL_MS, log);
+                sup.run(&path, &stop);
+                sup.stop();
+            });
+    }
+    // 界面线程在这里：转发点击动作给工作线程；设置窗开在界面线程；退出只收界面线程。
+    loop {
+        match handle.rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(overlay::UiAction::Quit) => break,
+            Ok(overlay::UiAction::OpenSettings) => {
+                println!("UI_ACTION OpenSettings");
+                settings_window::open(&root_buf);
+            }
+            Ok(a) => {
+                println!("UI_ACTION {:?}", a);
+                inbox.push(a);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
         }
     }
@@ -1289,7 +1368,8 @@ fn main() {
         "guide" => std::process::exit(cmd_guide()),
         "restore" => std::process::exit(cmd_restore(&root)),
         "suite" => std::process::exit(cmd_suite(&root)),
-        "ui" => std::process::exit(cmd_ui(&root)),
+        "ui" => std::process::exit(cmd_ui(&root, &args[2..])),
+        "daemon" => std::process::exit(cmd_daemon(&root)),
         "ai-edit" => std::process::exit(cmd_ai_edit(&root)),
         "secret" => std::process::exit(cmd_secret(&root, &args[2..])),
         "idle" => std::process::exit(cmd_idle(&root, &args[2..])),

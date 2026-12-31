@@ -228,6 +228,10 @@ pub struct Agent {
     pub past: Earlier,
     /// Last sentence meant for the user (e.g. "已停止当前任务").
     pub last_notice: Option<String>,
+    /// T-039: a caller (the resident daemon) is told whenever the state changes.
+    pub watch: Option<Box<dyn Fn(State) + Send>>,
+    /// Last state handed to `watch` (so each change is reported exactly once).
+    reported: State,
     pub stats: AgentStats,
 }
 
@@ -255,7 +259,19 @@ impl Agent {
             cleared: false,
             past: Earlier::new(&cfg),
             last_notice: None,
+            watch: None,
+            reported: State::Idle,
             stats: AgentStats::default(),
+        }
+    }
+
+    /// Hand the current state to `watch` when it changed since the last report.
+    fn report_state(&mut self) {
+        if self.state != self.reported {
+            self.reported = self.state;
+            if let Some(w) = &self.watch {
+                w(self.state);
+            }
         }
     }
 
@@ -866,6 +882,7 @@ impl Agent {
                         }
                         let t = self.mono_ms();
                         self.tick(t);
+                        self.report_state();
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -881,6 +898,7 @@ impl Agent {
             self.stats.wakeups += 1;
             let t = self.mono_ms();
             self.handle_at(ev, t);
+            self.report_state();
         }
     }
 }
