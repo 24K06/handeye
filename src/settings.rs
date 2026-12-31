@@ -18,6 +18,10 @@ max_steps = 20
 max_ms = 120000
 spend_limit = 0
 
+[log]
+pictures = false
+pictures_most = 20
+
 [model]
 base = \"https://dashscope.aliyuncs.com/compatible-mode/v1\"
 model = \"qwen-vl-max\"
@@ -95,6 +99,10 @@ pub struct Settings {
     pub spend_limit_usd: f64,
     /// 代理（[net] proxy：空 = 跟随系统；none = 直连；其余是 HTTP 代理地址）。
     pub proxy: String,
+    /// 诊断快照开关（[log] pictures，默认关）。
+    pub pictures: bool,
+    /// 诊断快照最多留几张（[log] pictures_most，1–200，默认 20）。
+    pub pictures_most: usize,
 }
 
 impl Default for Settings {
@@ -119,6 +127,8 @@ impl Default for Settings {
             services: Vec::new(),
             spend_limit_usd: 0.0,
             proxy: String::new(),
+            pictures: false,
+            pictures_most: crate::snaps::MOST,
         }
     }
 }
@@ -159,7 +169,7 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             });
         }
     };
-    let known_sections = ["budget", "model", "voice", "stt", "net", "screen", "image"];
+    let known_sections = ["budget", "log", "model", "voice", "stt", "net", "screen", "image"];
     let mut svc_text = String::new();
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
@@ -205,6 +215,15 @@ pub fn parse_settings(text: &str) -> (Settings, Option<SettingsIssue>) {
             ("budget", "spend_limit") => match unq.parse::<f64>() {
                 Ok(n) if n.is_finite() && n >= 0.0 => s.spend_limit_usd = n,
                 _ => note_issue(lineno, "budget", k, "不是非负数（0 表示不限）", &mut issue),
+            },
+            ("log", "pictures") => match unq {
+                "true" => s.pictures = true,
+                "false" => s.pictures = false,
+                _ => note_issue(lineno, "log", k, "只能是 true 或 false", &mut issue),
+            },
+            ("log", "pictures_most") => match unq.parse::<usize>() {
+                Ok(n) if (1..=200).contains(&n) => s.pictures_most = n,
+                _ => note_issue(lineno, "log", k, "取值范围为 1–200", &mut issue),
             },
             ("net", "proxy") => {
                 if crate::proxy::parse(unq).is_ok() {
@@ -457,6 +476,25 @@ mod tests {
         let issue = issue.expect("不支持的代理写法要报");
         assert_eq!((issue.section.as_str(), issue.key.as_str()), ("net", "proxy"));
         assert_eq!(s.proxy, "");
+    }
+
+    #[test]
+    fn snapshot_switch_and_limit_are_parsed_and_validated() {
+        let (s, issue) = parse_settings("[log]\npictures = true\npictures_most = 30\n");
+        assert!(issue.is_none(), "{:?}", issue);
+        assert!(s.pictures);
+        assert_eq!(s.pictures_most, 30);
+        let (s, issue) = parse_settings("[log]\npictures = maybe\n");
+        let issue = issue.expect("非 true/false 要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("log", "pictures"));
+        assert!(!s.pictures);
+        let (s, issue) = parse_settings("[log]\npictures_most = 0\n");
+        let issue = issue.expect("0 张要报");
+        assert_eq!((issue.section.as_str(), issue.key.as_str()), ("log", "pictures_most"));
+        assert_eq!(s.pictures_most, 20);
+        let (s, issue) = parse_settings("[log]\npictures_most = 999\n");
+        assert!(issue.is_some());
+        assert_eq!(s.pictures_most, 20);
     }
 
     #[test]

@@ -66,6 +66,11 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticEntry] = &[
         desensitize: "仅时间/动作/字符数，无内容",
         evictable: true,
     },
+    DiagnosticEntry {
+        file_name: "pictures.jsonl",
+        desensitize: "仅时间/原因/关联 run/文件名/字节数，无内容",
+        evictable: true,
+    },
 ];
 
 pub fn registered(file_name: &str) -> bool {
@@ -267,7 +272,7 @@ mod tests {
 
     #[test]
     fn new_logs_are_registered_in_diagnostic_export() {
-        for name in ["system.log", "operation.log", "ai.log", "crash.log", "usage.jsonl"] {
+        for name in ["system.log", "operation.log", "ai.log", "crash.log", "usage.jsonl", "pictures.jsonl"] {
             assert!(registered(name), "{} not registered", name);
         }
     }

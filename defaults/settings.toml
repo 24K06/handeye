@@ -4,6 +4,10 @@ max_steps = 20
 max_ms = 120000
 spend_limit = 0
 
+[log]
+pictures = false
+pictures_most = 20
+
 [model]
 base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 model = "qwen-vl-max"
