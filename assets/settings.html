@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>HandEye 设置</title>
+<style>
+body{font:14px "Microsoft YaHei",sans-serif;margin:18px;color:#1f2937;background:#fcfcfd}
+h1{font-size:16px;margin:0 0 12px}
+label{display:block;margin:10px 0 4px;color:#4b5563}
+input{width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font:inherit}
+.row{display:flex;gap:12px}.row>div{flex:1}
+button{margin-top:16px;padding:7px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font:inherit;cursor:pointer}
+#msg{margin-top:10px;color:#16a34a}#msg.err{color:#dc2626}
+small{color:#6b7280}
+</style></head><body>
+<h1>HandEye 设置</h1>
+<div class="row"><div><label>单个任务最多步数</label><input id="max_steps" type="number" min="1" max="1000" value="{{max_steps}}"></div>
+<div><label>单个任务最长时长（毫秒）</label><input id="max_ms" type="number" min="100" max="3600000" value="{{max_ms}}"></div></div>
+<label>模型服务地址（OpenAI 兼容）</label><input id="base" value="{{base}}">
+<label>模型名</label><input id="model" value="{{model}}">
+<label>Key 所在环境变量名</label><input id="api_key_env" value="{{api_key_env}}">
+<small>只填环境变量名，不要填 Key 本身。</small>
+<div><button id="save">保存</button></div>
+<div id="msg"></div>
+<script>
+const $ = id => document.getElementById(id);
+const post = window.chrome && window.chrome.webview ? (m) => window.chrome.webview.postMessage(m) : (m) => console.log(m);
+document.getElementById('save').onclick = () => {
+  const msg = $('msg'); msg.className = '';
+  post({cmd:'save', max_steps:Number($('max_steps').value), max_ms:Number($('max_ms').value),
+        base:$('base').value.trim(), model:$('model').value.trim(), api_key_env:$('api_key_env').value.trim()});
+};
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener('message', e => {
+    const d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+    const msg = $('msg'); msg.textContent = d.message || ''; msg.className = d.ok ? '' : 'err';
+  });
+}
+</script></body></html>

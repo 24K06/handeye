@@ -12,6 +12,7 @@ mod overlay;
 mod png;
 mod pointer_lease;
 mod settings;
+mod settings_window;
 mod snapshot;
 mod uia;
 mod wire;
@@ -753,7 +754,8 @@ fn cmd_suite(root: &Path) -> i32 {
 }
 
 
-fn cmd_ui(_root: &Path) -> i32 {
+fn cmd_ui(root: &Path) -> i32 {
+    let root_buf = root.to_path_buf();
     // Crescent demo: show the ball, walk through the five states, print the click actions.
     let handle = match overlay::spawn() {
         Ok(h) => h,
@@ -782,6 +784,10 @@ fn cmd_ui(_root: &Path) -> i32 {
     loop {
         match handle.rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(overlay::UiAction::Quit) => break,
+            Ok(overlay::UiAction::OpenSettings) => {
+                println!("UI_ACTION OpenSettings");
+                settings_window::open(&root_buf);
+            }
             Ok(a) => println!("UI_ACTION {:?}", a),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if std::time::Instant::now() > deadline {

@@ -322,3 +322,96 @@ mod tests {
         assert_eq!(crate::scan_text_for_credentials(&text), 0);
     }
 }
+
+/// Validate + save settings sent by the settings window (JSON object). Returns a JSON reply
+/// `{"ok":true,...}` or `{"ok":false,"error":"..."}`. Old file is backed up first.
+pub fn apply_settings_json(root: &Path, j: &crate::wire::Json) -> String {
+    let reply = |ok: bool, msg: &str| -> String {
+        let obj = crate::wire::Json::Obj(vec![
+            ("ok".to_string(), crate::wire::Json::Bool(ok)),
+            ("message".to_string(), crate::wire::Json::Str(msg.to_string())),
+        ]);
+        obj.render()
+    };
+    let num = |key: &str| j.get(key).and_then(|v| v.as_f64());
+    let txt = |key: &str| j.get(key).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let max_steps = match num("max_steps") {
+        Some(n) if n.is_finite() && n >= 1.0 && n <= 1000.0 => n as usize,
+        _ => return reply(false, "[budget].max_steps 必须是 1~1000 的整数"),
+    };
+    let max_ms = match num("max_ms") {
+        Some(n) if n.is_finite() && n >= 100.0 && n <= 3_600_000.0 => n as u64,
+        _ => return reply(false, "[budget].max_ms 必须是 100~3600000 的整数"),
+    };
+    let base = match txt("base") {
+        Some(b) if b.starts_with("http://") || b.starts_with("https://") => b,
+        _ => return reply(false, "[model].base 必须以 http:// 或 https:// 开头"),
+    };
+    let model = match txt("model") {
+        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+        _ => return reply(false, "[model].model 不能为空"),
+    };
+    let api_key_env = match txt("api_key_env") {
+        Some(e) if !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => e,
+        _ => return reply(false, "[model].api_key_env 只能是环境变量名（字母数字下划线）"),
+    };
+    let text = format!(
+        "# HandEye settings（可改，重启生效）\n[budget]\nmax_steps = {}\nmax_ms = {}\n\n[model]\nbase = \"{}\"\nmodel = \"{}\"\napi_key_env = \"{}\"\n",
+        max_steps, max_ms, base, model, api_key_env
+    );
+    let path = root.join("settings.toml");
+    if let Ok(old) = fs::read_to_string(&path) {
+        if old != text {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let bak = root.join("backups").join(format!("settings_{}", ts)).join("settings.toml");
+            if let Some(p) = bak.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            let _ = fs::write(&bak, old.as_bytes());
+        }
+    }
+    match fs::write(&path, text.as_bytes()) {
+        Ok(_) => reply(true, "已保存，重启后生效"),
+        Err(e) => reply(false, &format!("保存失败：{}", e)),
+    }
+}
+
+#[cfg(test)]
+mod apply_tests {
+    use super::*;
+    use crate::wire::Json;
+
+    #[test]
+    fn settings_window_save_validates_and_writes() {
+        let root = std::env::temp_dir().join(format!("handeye_apply_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bad = Json::parse(r#"{"max_steps":0,"max_ms":1000,"base":"http://x","model":"m","api_key_env":"K"}"#).unwrap();
+        let r = apply_settings_json(&root, &bad);
+        assert!(r.contains("\"ok\":false"), "{}", r);
+        assert!(r.contains("max_steps"));
+        let good = Json::parse(r#"{"max_steps":9,"max_ms":9000,"base":"http://x","model":"m","api_key_env":"K"}"#).unwrap();
+        let r = apply_settings_json(&root, &good);
+        assert!(r.contains("\"ok\":true"), "{}", r);
+        let s = load_settings(&root);
+        assert_eq!(s.max_steps, 9);
+        assert_eq!(s.max_ms, 9000);
+        // saving again with different value leaves a backup of the old file
+        let good2 = Json::parse(r#"{"max_steps":10,"max_ms":9000,"base":"http://x","model":"m","api_key_env":"K"}"#).unwrap();
+        assert!(apply_settings_json(&root, &good2).contains("\"ok\":true"));
+        let backups = root.join("backups");
+        let mut found = false;
+        for e in fs::read_dir(&backups).unwrap().flatten() {
+            let p = e.path().join("settings.toml");
+            if let Ok(t) = fs::read_to_string(p) {
+                if t.contains("max_steps = 9") {
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "backup before overwrite missing");
+    }
+}
